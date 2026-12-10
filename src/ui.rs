@@ -1006,6 +1006,11 @@ unsafe fn begin_drag(hwnd: HWND) {
             }
         }
     }
+    // Bring the carried cards, then the dragged card itself, above every other overlay window.
+    for m in &members {
+        let _ = SetWindowPos(HWND(m.1 as *mut c_void), HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+    let _ = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     let others = cards.iter().filter(|c| !in_group.contains(&c.0)).map(|c| c.2).collect();
     DRAG.with(|d| *d.borrow_mut() = Some(Drag { members, others }));
 }
