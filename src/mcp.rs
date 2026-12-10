@@ -1,0 +1,167 @@
+//! `claude-overlay.exe --mcp`: a stdio MCP server that forwards tool calls to the
+//! running overlay (starting it first if needed).
+
+use crate::state::port;
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpStream;
+use std::os::windows::ffi::OsStrExt;
+use windows::core::{w, PCWSTR};
+use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+use std::time::{Duration, Instant};
+
+fn tools() -> Value {
+    json!([
+      {
+        "name": "update_plan",
+        "description": "Keep the task list the overlay shows on the user's screen while you work. \
+Use it for every request that edits files or runs more than one command. \
+First call: {\"title\", \"intro\", \"items\"} (title is required: a quick short project title), the whole plan in order, short imperative phrases (at most ~7 words, no numbering), \
+the step you are starting \"in_progress\", the rest \"pending\". \
+Next step: {\"advance\": true} alongside the call that begins it (completes the in_progress step, starts the next pending one). \
+Out of order: {\"done\": [2], \"start\": 4} (1-based). \
+Plan changed: send {\"items\"} again, the new whole list. \
+Keep exactly one step in_progress while working and none when everything is done. \
+Never spend a message on this tool alone: send it in the same message as another tool call.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "project": {"type": "string", "description": "Name of the project this work belongs to, e.g. the working folder name. Each project gets its own card on screen. Defaults to \"default\"."},
+            "title": {"type": "string", "description": "REQUIRED with items: a quick short title for this project (2-4 words), shown in the card header."},
+            "intro": {"type": "string", "description": "One short sentence telling the user what you are about to do; shown above the list. Used with items."},
+            "items": {
+              "type": "array", "minItems": 1, "maxItems": 12,
+              "description": "The whole plan, in order; replaces the previous list.",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "content": {"type": "string"},
+                  "status": {"type": "string", "enum": ["pending", "in_progress", "completed", "review"], "description": "review = basically done, but the user needs to look at it (shown with an i)"}
+                },
+                "required": ["content", "status"]
+              }
+            },
+            "advance": {"type": "boolean", "description": "Complete the in_progress step and start the next pending one."},
+            "done": {"type": "array", "items": {"type": "number"}, "description": "1-based steps to mark completed."},
+            "start": {"type": "number", "description": "1-based step to mark in_progress."},
+            "scope": {"type": "string", "enum": ["first_task", "continuation", "new_task"], "description": "Accepted for compatibility; the overlay ignores it."}
+          }
+        }
+      },
+      {
+        "name": "wrap_up",
+        "description": "Call once when this turn's work is done, before your closing message. Checks off any step still in progress and shows a short recap under the list. \
+When the next move is the user's call, also pass one short question in `ask` and 1-2 buttons in `actions`; otherwise send the recap alone. \
+The recap is two or three short sentences (about 300 characters) saying what is now true and what is not done or not verified.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "project": {"type": "string", "description": "Project name, as used in update_plan."},
+            "recap": {"type": "string", "description": "What is now true or changed, then where it stands."},
+            "ask": {"type": "string", "description": "The one decision for the user, at most 100 characters. Omit when nothing is pending."},
+            "actions": {
+              "type": "array", "maxItems": 2,
+              "description": "Button labels answering the ask, recommendation first.",
+              "items": {"type": "object", "properties": {"label": {"type": "string"}}, "required": ["label"]}
+            },
+            "blocked": {"type": "boolean", "description": "True when your work stops until the user answers."}
+          },
+          "required": ["recap"]
+        }
+      },
+      {
+        "name": "overlay_control",
+        "description": "Control the overlay window itself: show, hide, clear the plan, make it click-through, or move it to a screen corner.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "action": {"type": "string", "enum": ["show", "hide", "clear", "click_through", "move", "spacing", "snap_radius", "quit"]},
+            "project": {"type": "string", "description": "For show, hide, clear and move: limit to this project. Omit for all projects."},
+            "value": {"type": "number", "description": "For spacing: gap to the screen edges in pixels (0-64). For snap_radius: how close a dragged card must get to snap, in pixels (0-80)."},
+            "enabled": {"type": "boolean", "description": "For click_through: true lets mouse clicks pass through the overlay."},
+            "corner": {"type": "string", "enum": ["top_left", "top_right", "bottom_left", "bottom_right"], "description": "For move."}
+          },
+          "required": ["action"]
+        }
+      }
+    ])
+}
+
+fn connect() -> Option<TcpStream> {
+    TcpStream::connect_timeout(
+        &format!("127.0.0.1:{}", port()).parse().ok()?,
+        Duration::from_millis(300),
+    )
+    .ok()
+}
+
+/// Connects to the overlay, launching it (detached, no console) if it is not running.
+fn connect_or_launch() -> Option<TcpStream> {
+    if let Some(c) = connect() {
+        return Some(c);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        // ShellExecute does not inherit our stdin/stdout pipes, unlike Command::spawn.
+        let path: Vec<u16> = exe.as_os_str().encode_wide().chain(Some(0)).collect();
+        unsafe {
+            ShellExecuteW(None, w!("open"), PCWSTR(path.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+        }
+    }
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_secs(6) {
+        std::thread::sleep(Duration::from_millis(150));
+        if let Some(c) = connect() {
+            return Some(c);
+        }
+    }
+    None
+}
+
+fn forward(tool: &str, args: &Value) -> Result<String, String> {
+    let mut conn = connect_or_launch().ok_or("could not reach or start the overlay")?;
+    let _ = conn.set_read_timeout(Some(Duration::from_secs(5)));
+    writeln!(conn, "{}", json!({"tool": tool, "args": args})).map_err(|e| e.to_string())?;
+    let mut line = String::new();
+    BufReader::new(conn).read_line(&mut line).map_err(|e| e.to_string())?;
+    let v: Value = serde_json::from_str(&line).map_err(|e| e.to_string())?;
+    let text = v["text"].as_str().unwrap_or("").to_string();
+    if v["ok"].as_bool() == Some(true) { Ok(text) } else { Err(text) }
+}
+
+pub fn run() {
+    let stdin = std::io::stdin();
+    let mut stdout = std::io::stdout();
+    for line in stdin.lock().lines().map_while(Result::ok) {
+        let Ok(req) = serde_json::from_str::<Value>(&line) else { continue };
+        let Some(id) = req.get("id").cloned() else { continue }; // notifications need no reply
+        let method = req["method"].as_str().unwrap_or("");
+        let result: Result<Value, (i32, String)> = match method {
+            "initialize" => Ok(json!({
+                "protocolVersion": req["params"]["protocolVersion"].as_str().unwrap_or("2025-06-18"),
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "claude-overlay", "version": env!("CARGO_PKG_VERSION")}
+            })),
+            "ping" => Ok(json!({})),
+            "tools/list" => Ok(json!({"tools": tools()})),
+            "tools/call" => {
+                let name = req["params"]["name"].as_str().unwrap_or("");
+                let args = req["params"].get("arguments").cloned().unwrap_or_else(|| json!({}));
+                let (text, is_err) = match forward(name, &args) {
+                    Ok(t) => (t, false),
+                    Err(e) => (e, true),
+                };
+                Ok(json!({"content": [{"type": "text", "text": text}], "isError": is_err}))
+            }
+            _ => Err((-32601, format!("method not found: {method}"))),
+        };
+        let reply = match result {
+            Ok(r) => json!({"jsonrpc": "2.0", "id": id, "result": r}),
+            Err((code, message)) => {
+                json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
+            }
+        };
+        let _ = writeln!(stdout, "{reply}");
+        let _ = stdout.flush();
+    }
+}

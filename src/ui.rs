@@ -1,0 +1,1290 @@
+//! One layered, always-on-top card per project (GDI+, per-pixel alpha), a tray
+//! icon with a project/spacing menu, edge snapping and collapse-to-arrow tabs.
+
+use crate::state::{self, Attach, Rel, Collapsed, Corner, Edge, HSnap, Placement, Project, State, Status, VSnap};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, Ordering};
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::Graphics::GdiPlus::*;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::GetDpiForSystem;
+use windows::Win32::UI::Shell::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+const WM_TRAY: u32 = WM_APP + 1;
+const WM_REFRESH: u32 = WM_APP + 2;
+const TIMER_SPIN: usize = 1;
+
+const CMD_HIDE_ALL: usize = 1;
+const CMD_SHOW_ALL: usize = 2;
+const CMD_CLICK_THROUGH: usize = 3;
+const CMD_RESET_POS: usize = 4;
+const CMD_QUIT: usize = 5;
+const CMD_PROJECT_BASE: usize = 1000;
+const CMD_SPACING_BASE: usize = 2000;
+const SPACINGS: [i32; 8] = [0, 3, 5, 8, 12, 16, 24, 32];
+const CMD_SNAP_BASE: usize = 3000;
+const SNAPS: [i32; 6] = [0, 7, 14, 21, 28, 42];
+
+const PIXEL_FORMAT_32BPP_PARGB: i32 = 0x000E_200B;
+
+static MAIN: AtomicIsize = AtomicIsize::new(0);
+static ANGLE: AtomicI32 = AtomicI32::new(0);
+static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+static DRAGGING: AtomicBool = AtomicBool::new(false);
+
+/// Which sides of a card are glued to a neighbour: (top, bottom, left, right).
+type Merge = (bool, bool, bool, bool);
+const NO_MERGE: Merge = (false, false, false, false);
+
+thread_local! {
+    /// project name -> card window handle (UI thread only)
+    static CARDS: RefCell<Vec<(String, isize)>> = const { RefCell::new(Vec::new()) };
+    /// project name -> (merged with a card above, merged with a card below)
+    static FLAGS: RefCell<HashMap<String, Merge>> = RefCell::new(HashMap::new());
+    static DRAG: RefCell<Option<Drag>> = const { RefCell::new(None) };
+}
+
+/// State of a drag in progress: the cards carried along and the ones left behind.
+#[derive(Clone)]
+struct Drag {
+    // name, hwnd, dx, dy (relative to the dragged card), width, height
+    members: Vec<(String, isize, i32, i32, i32, i32)>,
+    others: Vec<RECT>,
+}
+
+/// Asks the UI thread to shut the overlay down (state is already saved).
+pub fn request_quit() {
+    let h = MAIN.load(Ordering::SeqCst);
+    if h != 0 {
+        unsafe {
+            let _ = PostMessageW(HWND(h as *mut c_void), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+/// Safe to call from any thread: asks the UI thread to redraw from the shared state.
+pub fn request_refresh() {
+    let h = MAIN.load(Ordering::SeqCst);
+    if h != 0 {
+        unsafe {
+            let _ = PostMessageW(HWND(h as *mut c_void), WM_REFRESH, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().collect()
+}
+fn wz(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(Some(0)).collect()
+}
+fn scale() -> f32 {
+    unsafe { GetDpiForSystem() as f32 / 96.0 }
+}
+const fn argb(a: u32, r: u32, g: u32, b: u32) -> u32 {
+    (a << 24) | (r << 16) | (g << 8) | b
+}
+fn margin_px(margin: i32) -> i32 {
+    (margin as f32 * scale()).round() as i32
+}
+
+fn card_hwnd(name: &str) -> Option<HWND> {
+    CARDS.with(|c| c.borrow().iter().find(|(n, _)| n == name).map(|(_, h)| HWND(*h as *mut c_void)))
+}
+fn name_of(h: HWND) -> Option<String> {
+    CARDS.with(|c| c.borrow().iter().find(|(_, x)| *x == h.0 as isize).map(|(n, _)| n.clone()))
+}
+
+// ---------------------------------------------------------------- drawing
+
+struct Canvas {
+    g: *mut GpGraphics,
+    family: *mut GpFontFamily,
+    fmt: *mut GpStringFormat,
+    s: f32,
+}
+
+impl Canvas {
+    unsafe fn new(g: *mut GpGraphics, s: f32) -> Canvas {
+        GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
+        GdipSetTextRenderingHint(g, TextRenderingHintAntiAlias);
+        let mut family = null_mut();
+        GdipCreateFontFamilyFromName(w!("Consolas"), null_mut(), &mut family);
+        let mut fmt = null_mut();
+        GdipStringFormatGetGenericTypographic(&mut fmt);
+        Canvas { g, family, fmt, s }
+    }
+
+    unsafe fn free(self) {
+        GdipDeleteFontFamily(self.family);
+        GdipDeleteGraphics(self.g);
+    }
+
+    unsafe fn font(&self, px: f32, bold: bool) -> *mut GpFont {
+        let mut f = null_mut();
+        GdipCreateFont(self.family, px * self.s, if bold { 1 } else { 0 }, UnitPixel, &mut f);
+        f
+    }
+
+    unsafe fn measure(&self, text: &str, f: *mut GpFont, max_w: f32) -> RectF {
+        let t = wide(text);
+        let rect = RectF { X: 0.0, Y: 0.0, Width: max_w, Height: 10000.0 };
+        let mut bb = RectF::default();
+        GdipMeasureString(self.g, PCWSTR(t.as_ptr()), t.len() as i32, f, &rect, self.fmt, &mut bb, null_mut(), null_mut());
+        bb
+    }
+
+    /// Measures wrapped text and, when `draw`, paints it. Returns the height used.
+    unsafe fn text(&self, text: &str, f: *mut GpFont, color: u32, x: f32, y: f32, max_w: f32, draw: bool) -> f32 {
+        let h = self.measure(text, f, max_w).Height;
+        if draw {
+            let t = wide(text);
+            let rect = RectF { X: x, Y: y, Width: max_w, Height: h + 4.0 };
+            let mut brush = null_mut();
+            GdipCreateSolidFill(color, &mut brush);
+            GdipDrawString(self.g, PCWSTR(t.as_ptr()), t.len() as i32, f, &rect, self.fmt, brush as *mut GpBrush);
+            GdipDeleteBrush(brush as *mut GpBrush);
+        }
+        h
+    }
+
+    unsafe fn line_height(&self, f: *mut GpFont) -> f32 {
+        self.measure("Ag", f, 1000.0).Height
+    }
+
+    unsafe fn pen(&self, color: u32, width: f32) -> *mut GpPen {
+        let mut p = null_mut();
+        GdipCreatePen1(color, width * self.s, UnitPixel, &mut p);
+        GdipSetPenStartCap(p, LineCapRound);
+        GdipSetPenEndCap(p, LineCapRound);
+        GdipSetPenLineJoin(p, LineJoinRound);
+        p
+    }
+
+    unsafe fn fill_rounded(&self, x: f32, y: f32, w: f32, h: f32, r: f32, fill: u32, border: u32) {
+        let mut path = null_mut();
+        GdipCreatePath(FillModeAlternate, &mut path);
+        let d = r * 2.0;
+        GdipAddPathArc(path, x, y, d, d, 180.0, 90.0);
+        GdipAddPathArc(path, x + w - d, y, d, d, 270.0, 90.0);
+        GdipAddPathArc(path, x + w - d, y + h - d, d, d, 0.0, 90.0);
+        GdipAddPathArc(path, x, y + h - d, d, d, 90.0, 90.0);
+        GdipClosePathFigure(path);
+        let mut brush = null_mut();
+        GdipCreateSolidFill(fill, &mut brush);
+        GdipFillPath(self.g, brush as *mut GpBrush, path);
+        GdipDeleteBrush(brush as *mut GpBrush);
+        let pen = self.pen(border, 1.0);
+        GdipDrawPath(self.g, pen, path);
+        GdipDeletePen(pen);
+        GdipDeletePath(path);
+    }
+
+    unsafe fn icon(&self, status: Status, cx: f32, cy: f32, r: f32) {
+        let s = self.s;
+        match status {
+            Status::Completed => {
+                let mut brush = null_mut();
+                GdipCreateSolidFill(argb(255, 166, 166, 166), &mut brush);
+                GdipFillEllipse(self.g, brush as *mut GpBrush, cx - r, cy - r, r * 2.0, r * 2.0);
+                GdipDeleteBrush(brush as *mut GpBrush);
+                let pen = self.pen(argb(255, 0, 0, 0), 1.6);
+                let pts = [
+                    PointF { X: cx - 0.46 * r, Y: cy + 0.02 * r },
+                    PointF { X: cx - 0.10 * r, Y: cy + 0.40 * r },
+                    PointF { X: cx + 0.50 * r, Y: cy - 0.38 * r },
+                ];
+                GdipDrawLines(self.g, pen, pts.as_ptr(), 3);
+                GdipDeletePen(pen);
+            }
+            Status::InProgress => {
+                let pen = self.pen(argb(255, 255, 255, 255), 1.6);
+                let a = ANGLE.load(Ordering::Relaxed) as f32;
+                GdipDrawArc(self.g, pen, cx - r + s, cy - r + s, (r - s) * 2.0, (r - s) * 2.0, a, 270.0);
+                GdipDeletePen(pen);
+            }
+            Status::Review => {
+                let amber = argb(255, 255, 190, 60);
+                let ring = self.pen(amber, 1.4);
+                GdipDrawEllipse(self.g, ring, cx - r + s, cy - r + s, (r - s) * 2.0, (r - s) * 2.0);
+                GdipDeletePen(ring);
+                let mut br = null_mut();
+                GdipCreateSolidFill(amber, &mut br);
+                GdipFillEllipse(self.g, br as *mut GpBrush, cx - 0.9 * s, cy - 0.62 * r, 1.8 * s, 1.8 * s);
+                GdipDeleteBrush(br as *mut GpBrush);
+                let stem = self.pen(amber, 1.5);
+                GdipDrawLine(self.g, stem, cx, cy - 0.12 * r, cx, cy + 0.5 * r);
+                GdipDeletePen(stem);
+            }
+            Status::Pending => {
+                let pen = self.pen(argb(255, 140, 140, 140), 1.3);
+                for i in 0..8 {
+                    GdipDrawArc(self.g, pen, cx - r + s, cy - r + s, (r - s) * 2.0, (r - s) * 2.0, i as f32 * 45.0, 24.0);
+                }
+                GdipDeletePen(pen);
+            }
+        }
+    }
+
+    /// Lays one project card out. With `draw == false` it only measures. Returns the total height.
+    unsafe fn layout(&self, p: &Project, width: f32, draw: bool) -> f32 {
+        let s = self.s;
+        let pad = 10.0 * s;
+        let icon_d = 11.0 * s;
+        let text_x = pad + icon_d + 8.0 * s;
+        let mut y = pad;
+
+        let f_intro = self.font(12.0, true);
+        let f_item = self.font(12.0, false);
+        let f_small = self.font(11.0, false);
+        let f_ask = self.font(11.5, true);
+
+        // header: project name on the left, close button on the right
+        let lh_small = self.line_height(f_small);
+        let close = close_rect(width as i32, s);
+        let hh = lh_small.max((close.bottom - close.top) as f32);
+        if draw {
+            let shown = if p.title.is_empty() { &p.name } else { &p.title };
+            let name: String = if shown.chars().count() > 24 {
+                shown.chars().take(23).chain(Some('…')).collect()
+            } else {
+                shown.clone()
+            };
+            self.text(&name, f_small, argb(255, 120, 120, 120), pad, y + (hh - lh_small) / 2.0, width - 2.0 * pad - 20.0 * s, true);
+            let pen = self.pen(argb(255, 200, 200, 200), 1.3);
+            let inset = 3.5 * s;
+            let (l, t, r, b) = (close.left as f32 + inset, close.top as f32 + inset, close.right as f32 - inset, close.bottom as f32 - inset);
+            GdipDrawLine(self.g, pen, l, t, r, b);
+            GdipDrawLine(self.g, pen, l, b, r, t);
+            GdipDeletePen(pen);
+        }
+        y += hh + 8.0 * s;
+
+        if !p.intro.is_empty() {
+            y += self.text(&p.intro, f_intro, argb(255, 255, 255, 255), pad, y, width - 2.0 * pad, draw) + 8.0 * s;
+        }
+
+        let lh = self.line_height(f_item);
+        for it in &p.items {
+            let color = match it.status {
+                Status::Completed => argb(255, 154, 154, 154),
+                Status::InProgress => argb(255, 255, 255, 255),
+                Status::Pending => argb(255, 140, 140, 140),
+                Status::Review => argb(255, 255, 214, 150),
+            };
+            let h = self.text(&it.content, f_item, color, text_x, y, width - text_x - pad, draw);
+            if draw {
+                self.icon(it.status, pad + icon_d / 2.0, y + lh / 2.0, icon_d / 2.0 - s);
+            }
+            y += h.max(lh) + 6.0 * s;
+        }
+        if !p.items.is_empty() {
+            y -= 2.0 * s;
+        }
+
+        if let Some(recap) = &p.recap {
+            if !p.items.is_empty() {
+                if draw {
+                    let pen = self.pen(argb(255, 60, 60, 60), 1.0);
+                    GdipDrawLine(self.g, pen, pad, y, width - pad, y);
+                    GdipDeletePen(pen);
+                }
+                y += 7.0 * s;
+            }
+            y += self.text(recap, f_small, argb(255, 181, 181, 181), pad, y, width - 2.0 * pad, draw) + 6.0 * s;
+            if let Some(ask) = &p.ask {
+                y += self.text(ask, f_ask, argb(255, 255, 255, 255), pad, y, width - 2.0 * pad, draw) + 6.0 * s;
+                let mut x = pad;
+                for (i, label) in p.actions.iter().enumerate() {
+                    let tw = self.measure(label, f_small, 1000.0).Width;
+                    let pw = tw + 14.0 * s;
+                    let ph = lh_small + 6.0 * s;
+                    if draw {
+                        let primary = i == 0;
+                        self.fill_rounded(
+                            x,
+                            y,
+                            pw,
+                            ph,
+                            2.0 * s,
+                            if primary { argb(255, 232, 232, 232) } else { argb(255, 30, 30, 30) },
+                            if primary { argb(255, 232, 232, 232) } else { argb(255, 70, 70, 70) },
+                        );
+                        let c = if primary { argb(255, 24, 24, 24) } else { argb(255, 235, 235, 235) };
+                        self.text(label, f_small, c, x + 7.0 * s, y + 3.0 * s, pw, true);
+                    }
+                    x += pw + 5.0 * s;
+                }
+                if !p.actions.is_empty() {
+                    y += lh_small + 6.0 * s + 6.0 * s;
+                }
+            }
+        }
+
+        GdipDeleteFont(f_intro);
+        GdipDeleteFont(f_item);
+        GdipDeleteFont(f_small);
+        GdipDeleteFont(f_ask);
+        y + pad - 4.0 * s
+    }
+}
+
+fn close_rect(width_px: i32, s: f32) -> RECT {
+    let pad = (10.0 * s).round() as i32;
+    let size = (14.0 * s).round() as i32;
+    RECT { left: width_px - pad - size, top: pad, right: width_px - pad, bottom: pad + size }
+}
+
+/// Renders into a premultiplied 32-bit DIB and pushes it as the window's surface.
+unsafe fn with_surface(hwnd: HWND, wi: i32, hi: i32, s: f32, f: &dyn Fn(&Canvas)) {
+    let screen = GetDC(HWND::default());
+    let memdc = CreateCompatibleDC(screen);
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: wi,
+            biHeight: -hi,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut bits: *mut c_void = null_mut();
+    let dib = CreateDIBSection(memdc, &bmi, DIB_RGB_COLORS, &mut bits, HANDLE::default(), 0);
+    let std::result::Result::Ok(dib) = dib else {
+        let _ = DeleteDC(memdc);
+        ReleaseDC(HWND::default(), screen);
+        return;
+    };
+    let old = SelectObject(memdc, dib);
+
+    let mut bmp = null_mut();
+    GdipCreateBitmapFromScan0(wi, hi, wi * 4, PIXEL_FORMAT_32BPP_PARGB, Some(bits as *const u8), &mut bmp);
+    let mut g = null_mut();
+    GdipGetImageGraphicsContext(bmp as *mut GpImage, &mut g);
+    let c = Canvas::new(g, s);
+    f(&c);
+    c.free();
+    GdipDisposeImage(bmp as *mut GpImage);
+
+    let size = SIZE { cx: wi, cy: hi };
+    let src = POINT { x: 0, y: 0 };
+    let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
+    let _ = UpdateLayeredWindow(hwnd, screen, None, Some(&size), memdc, Some(&src), COLORREF(0), Some(&blend), ULW_ALPHA);
+
+    SelectObject(memdc, old);
+    let _ = DeleteObject(dib);
+    let _ = DeleteDC(memdc);
+    ReleaseDC(HWND::default(), screen);
+}
+
+unsafe fn render_card(hwnd: HWND, p: &Project, merge: Merge) -> (i32, i32) {
+    let s = scale();
+    let width = (190.0 * s).round();
+    let screen = GetDC(HWND::default());
+    let mut mg = null_mut();
+    GdipCreateFromHDC(screen, &mut mg);
+    let mc = Canvas::new(mg, s);
+    let height = mc.layout(p, width, false).ceil();
+    mc.free();
+    ReleaseDC(HWND::default(), screen);
+
+    with_surface(hwnd, width as i32, height as i32, s, &|c| {
+        let mut bg = null_mut();
+        GdipCreateSolidFill(argb(185, 0, 0, 0), &mut bg);
+        GdipFillRectangle(c.g, bg as *mut GpBrush, 0.0, 0.0, width, height);
+        GdipDeleteBrush(bg as *mut GpBrush);
+        // No border at all on merged sides, so stacked cards read as one surface.
+        let edge = c.pen(argb(150, 90, 90, 90), 1.0);
+        let (l, r, t, b) = (0.5, width - 0.5, 0.5, height - 0.5);
+        if !merge.2 {
+            GdipDrawLine(c.g, edge, l, t, l, b);
+        }
+        if !merge.3 {
+            GdipDrawLine(c.g, edge, r, t, r, b);
+        }
+        if !merge.0 {
+            GdipDrawLine(c.g, edge, l, t, r, t);
+        }
+        if !merge.1 {
+            GdipDrawLine(c.g, edge, l, b, r, b);
+        }
+        GdipDeletePen(edge);
+        c.layout(p, width, true);
+    });
+    (width as i32, height as i32)
+}
+
+/// Pixel-art arrow cell test; the arrow points from `edge` into the screen.
+fn arrow_filled(edge: Edge, x: i32, y: i32) -> bool {
+    match edge {
+        Edge::Right => x >= (y - 4).abs(),
+        Edge::Left => (4 - x) >= (y - 4).abs(),
+        Edge::Bottom => y >= (x - 4).abs(),
+        Edge::Top => (4 - y) >= (x - 4).abs(),
+    }
+}
+
+unsafe fn render_tab(hwnd: HWND, edge: Edge, review: bool) -> (i32, i32) {
+    let s = scale();
+    let cell = ((1.25 * s).round() as i32).max(2);
+    let (gw, gh) = if matches!(edge, Edge::Left | Edge::Right) { (5, 9) } else { (9, 5) };
+    let pad = 2 * cell;
+    let (tw, th) = (gw * cell + 2 * pad, gh * cell + 2 * pad);
+    with_surface(hwnd, tw, th, s, &|c| {
+        GdipSetSmoothingMode(c.g, SmoothingModeNone);
+        let mut bg = null_mut();
+        GdipCreateSolidFill(argb(200, 0, 0, 0), &mut bg);
+        GdipFillRectangleI(c.g, bg as *mut GpBrush, 0, 0, tw, th);
+        GdipDeleteBrush(bg as *mut GpBrush);
+        let pen = c.pen(argb(200, 120, 120, 120), 1.0 / s);
+        GdipDrawRectangleI(c.g, pen, 0, 0, tw - 1, th - 1);
+        GdipDeletePen(pen);
+        let mut fg = null_mut();
+        GdipCreateSolidFill(argb(255, 255, 255, 255), &mut fg);
+        for gy in 0..gh {
+            for gx in 0..gw {
+                if arrow_filled(edge, gx, gy) {
+                    GdipFillRectangleI(c.g, fg as *mut GpBrush, pad + gx * cell, pad + gy * cell, cell, cell);
+                }
+            }
+        }
+        GdipDeleteBrush(fg as *mut GpBrush);
+        if review {
+            // amber pixel in the corner: this project is waiting for you
+            let mut am = null_mut();
+            GdipCreateSolidFill(argb(255, 255, 190, 60), &mut am);
+            GdipFillRectangleI(c.g, am as *mut GpBrush, 2, 2, cell, cell);
+            GdipDeleteBrush(am as *mut GpBrush);
+        }
+    });
+    (tw, th)
+}
+
+// ------------------------------------------------------------ placement
+
+unsafe fn primary_wa() -> RECT {
+    let mut r = RECT::default();
+    let _ = SystemParametersInfoW(SPI_GETWORKAREA, 0, Some(&mut r as *mut RECT as *mut c_void), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
+    r
+}
+
+unsafe fn monitor_work(m: HMONITOR) -> RECT {
+    let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    if GetMonitorInfoW(m, &mut mi).as_bool() {
+        mi.rcWork
+    } else {
+        primary_wa()
+    }
+}
+unsafe fn wa_at(x: i32, y: i32) -> RECT {
+    monitor_work(MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST))
+}
+unsafe fn wa_of_rect(r: &RECT) -> RECT {
+    monitor_work(MonitorFromRect(r, MONITOR_DEFAULTTONEAREST))
+}
+
+/// Snaps one axis to `lo + m` or `hi - size - m` within `t` pixels. Returns the value and -1/0/1.
+fn snap_axis(start: i32, size: i32, lo: i32, hi: i32, m: i32, t: i32) -> (i32, i32) {
+    let low = lo + m;
+    let high = hi - size - m;
+    if (start - low).abs() <= t {
+        (low, -1)
+    } else if (start - high).abs() <= t {
+        (high, 1)
+    } else {
+        (start, 0)
+    }
+}
+
+unsafe fn standalone(st: &State, p: &Project, w: i32, h: i32, m: i32, wa0: &RECT, stack: &mut i32) -> (i32, i32) {
+    if let Some(pl) = p.placement {
+        let wa = wa_at(pl.x + w / 2, pl.y + h / 2);
+        let px = match pl.h {
+            HSnap::Left => wa.left + m,
+            HSnap::Right => wa.right - w - m,
+            HSnap::None => pl.x,
+        };
+        let py = match pl.v {
+            VSnap::Top => wa.top + m,
+            VSnap::Bottom => wa.bottom - h - m,
+            VSnap::None => pl.y,
+        };
+        return (px.clamp(wa.left, (wa.right - w).max(wa.left)), py.clamp(wa.top, (wa.bottom - h).max(wa.top)));
+    }
+    // unplaced cards stack in the default corner, touching (so they merge)
+    let x = match st.corner {
+        Corner::TopLeft | Corner::BottomLeft => wa0.left + m,
+        _ => wa0.right - w - m,
+    };
+    let y = match st.corner {
+        Corner::TopLeft | Corner::TopRight => wa0.top + m + *stack,
+        _ => wa0.bottom - h - m - *stack,
+    };
+    *stack += h;
+    (x, y)
+}
+
+fn rect_at(x: i32, y: i32, w: i32, h: i32) -> RECT {
+    RECT { left: x, top: y, right: x + w, bottom: y + h }
+}
+
+/// Moves every card to where it belongs. Returns the rectangles of the non-collapsed cards.
+unsafe fn position_all(st: &State, sizes: &[(String, i32, i32)]) -> HashMap<String, RECT> {
+    let mut cards: HashMap<String, RECT> = HashMap::new();
+    if DRAGGING.load(Ordering::Relaxed) {
+        return cards;
+    }
+    let s = scale();
+    let _ = s;
+    let m = margin_px(st.margin);
+    let wa0 = primary_wa();
+    let mut stack = 0;
+    let mut tabs: Vec<(String, RECT)> = Vec::new();
+    let size_of = |n: &str| sizes.iter().find(|(x, _, _)| x == n).map(|(_, w, h)| (*w, *h));
+    let mut pending: Vec<&Project> = Vec::new();
+
+    for p in st.projects.iter().filter(|p| p.shown()) {
+        let Some((w, h)) = size_of(&p.name) else { continue };
+        if let Some(c) = p.collapsed {
+            let horiz = matches!(c.edge, Edge::Left | Edge::Right);
+            let wa = wa_at(if horiz { c.pos } else { c.at }, if horiz { c.at } else { c.pos });
+            let (x, y) = match c.edge {
+                Edge::Left => (wa.left, (c.at - h / 2).clamp(wa.top, (wa.bottom - h).max(wa.top))),
+                Edge::Right => (wa.right - w, (c.at - h / 2).clamp(wa.top, (wa.bottom - h).max(wa.top))),
+                Edge::Top => ((c.at - w / 2).clamp(wa.left, (wa.right - w).max(wa.left)), wa.top),
+                Edge::Bottom => ((c.at - w / 2).clamp(wa.left, (wa.right - w).max(wa.left)), wa.bottom - h),
+            };
+            tabs.push((p.name.clone(), rect_at(x, y, w, h)));
+        } else if p.attach.is_some() {
+            pending.push(p);
+        } else {
+            let (x, y) = standalone(st, p, w, h, m, &wa0, &mut stack);
+            cards.insert(p.name.clone(), rect_at(x, y, w, h));
+        }
+    }
+
+    // Glued cards follow their parent (so merged stacks stay merged when sizes or spacing change).
+    let mut progress = true;
+    while progress && !pending.is_empty() {
+        progress = false;
+        let mut next = Vec::new();
+        for p in pending {
+            let a = p.attach.as_ref().unwrap();
+            let (w, h) = size_of(&p.name).unwrap_or((0, 0));
+            match cards.get(&a.to).copied() {
+                Some(pr) => {
+                    let (x, y) = match a.rel {
+                        Rel::Below => (pr.left, pr.bottom),
+                        Rel::Above => (pr.left, pr.top - h),
+                        Rel::Right => (pr.right, pr.top),
+                        Rel::Left => (pr.left - w, pr.top),
+                    };
+                    cards.insert(p.name.clone(), rect_at(x, y, w, h));
+                    progress = true;
+                }
+                None => next.push(p),
+            }
+        }
+        pending = next;
+    }
+    for p in pending {
+        // parent missing or hidden: fall back to the card's own spot
+        let (w, h) = size_of(&p.name).unwrap_or((0, 0));
+        let (x, y) = standalone(st, p, w, h, m, &wa0, &mut stack);
+        cards.insert(p.name.clone(), rect_at(x, y, w, h));
+    }
+
+    for (name, r) in cards.iter().map(|(n, r)| (n, r)).chain(tabs.iter().map(|(n, r)| (n, r))) {
+        if let Some(hwnd) = card_hwnd(name) {
+            let _ = SetWindowPos(hwnd, HWND_TOPMOST, r.left, r.top, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        }
+    }
+    cards
+}
+
+/// Which sides of each card touch a neighbour, from real geometry.
+fn compute_flags(cards: &HashMap<String, RECT>) -> HashMap<String, Merge> {
+    let mut f: HashMap<String, Merge> = cards.keys().map(|k| (k.clone(), NO_MERGE)).collect();
+    for (an, a) in cards {
+        for (bn, b) in cards {
+            if an == bn {
+                continue;
+            }
+            if (a.bottom - b.top).abs() <= 2 && (a.left - b.left).abs() <= 4 {
+                f.get_mut(an).unwrap().1 = true; // a: bottom glued
+                f.get_mut(bn).unwrap().0 = true; // b: top glued
+            }
+            if (a.right - b.left).abs() <= 2 && (a.top - b.top).abs() <= 4 {
+                f.get_mut(an).unwrap().3 = true; // a: right glued
+                f.get_mut(bn).unwrap().2 = true; // b: left glued
+            }
+        }
+    }
+    f
+}
+
+unsafe fn ensure_card(name: &str) -> HWND {
+    if let Some(h) = card_hwnd(name) {
+        return h;
+    }
+    let hinst = GetModuleHandleW(None).unwrap();
+    let hwnd = CreateWindowExW(
+        WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+        w!("ClaudeOverlayWindow"),
+        w!("Claude Overlay"),
+        WS_POPUP,
+        0,
+        0,
+        10,
+        10,
+        None,
+        None,
+        hinst,
+        None,
+    )
+    .expect("create card window");
+    CARDS.with(|c| c.borrow_mut().push((name.to_string(), hwnd.0 as isize)));
+    hwnd
+}
+
+unsafe fn refresh_all() {
+    let st = state::snapshot();
+    let old = FLAGS.with(|f| f.borrow().clone());
+    let mut sizes: Vec<(String, i32, i32)> = Vec::new();
+    let mut spinning = false;
+    for p in &st.projects {
+        if !p.shown() {
+            if let Some(h) = card_hwnd(&p.name) {
+                let _ = ShowWindow(h, SW_HIDE);
+            }
+            continue;
+        }
+        let hwnd = ensure_card(&p.name);
+        let (w, h) = match p.collapsed {
+            Some(c) => render_tab(hwnd, c.edge, p.items.iter().any(|i| i.status == Status::Review)),
+            None => {
+                if p.items.iter().any(|i| i.status == Status::InProgress) {
+                    spinning = true;
+                }
+                render_card(hwnd, p, old.get(&p.name).copied().unwrap_or(NO_MERGE))
+            }
+        };
+        sizes.push((p.name.clone(), w, h));
+        // click-through applies to cards, never to the arrow tab (it has to stay clickable)
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let want = if st.click_through && p.collapsed.is_none() { ex | WS_EX_TRANSPARENT.0 as isize } else { ex & !(WS_EX_TRANSPARENT.0 as isize) };
+        if want != ex {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, want);
+        }
+    }
+    let cards = position_all(&st, &sizes);
+    if !DRAGGING.load(Ordering::Relaxed) {
+        // Cards that now touch (or no longer touch) redraw so merged edges disappear/appear.
+        let flags = compute_flags(&cards);
+        for p in st.projects.iter().filter(|p| p.shown() && p.collapsed.is_none()) {
+            let nf = flags.get(&p.name).copied().unwrap_or(NO_MERGE);
+            if old.get(&p.name).copied().unwrap_or(NO_MERGE) != nf {
+                if let Some(h) = card_hwnd(&p.name) {
+                    render_card(h, p, nf);
+                }
+            }
+        }
+        FLAGS.with(|f| *f.borrow_mut() = flags);
+    }
+    let main = HWND(MAIN.load(Ordering::SeqCst) as *mut c_void);
+    if spinning {
+        SetTimer(main, TIMER_SPIN, 33, None);
+    } else {
+        let _ = KillTimer(main, TIMER_SPIN);
+    }
+}
+
+unsafe fn tick() {
+    ANGLE.store((ANGLE.load(Ordering::Relaxed) + 12) % 360, Ordering::Relaxed);
+    let st = state::snapshot();
+    let flags = FLAGS.with(|f| f.borrow().clone());
+    for p in st.projects.iter().filter(|p| p.shown() && p.collapsed.is_none()) {
+        if p.items.iter().any(|i| i.status == Status::InProgress) {
+            if let Some(h) = card_hwnd(&p.name) {
+                render_card(h, p, flags.get(&p.name).copied().unwrap_or(NO_MERGE));
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------- tray
+
+unsafe fn make_icon() -> HICON {
+    const N: i32 = 32;
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: N,
+            biHeight: -N,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut bits: *mut c_void = null_mut();
+    let color = CreateDIBSection(HDC::default(), &bmi, DIB_RGB_COLORS, &mut bits, HANDLE::default(), 0).unwrap();
+    let px = std::slice::from_raw_parts_mut(bits as *mut u32, (N * N) as usize);
+    let seg = |px_: f32, py: f32, a: (f32, f32), b: (f32, f32)| -> f32 {
+        let (vx, vy) = (b.0 - a.0, b.1 - a.1);
+        let t = (((px_ - a.0) * vx + (py - a.1) * vy) / (vx * vx + vy * vy)).clamp(0.0, 1.0);
+        ((px_ - a.0 - t * vx).powi(2) + (py - a.1 - t * vy).powi(2)).sqrt()
+    };
+    for y in 0..N {
+        for x in 0..N {
+            let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
+            let d = ((fx - 16.0).powi(2) + (fy - 16.0).powi(2)).sqrt();
+            let circle = (15.0 - d + 0.5).clamp(0.0, 1.0);
+            let check = (seg(fx, fy, (9.0, 17.0), (14.0, 22.0)).min(seg(fx, fy, (14.0, 22.0), (23.5, 10.5))) - 1.6).clamp(0.0, 1.0);
+            let v = (235.0 * check + 30.0 * (1.0 - check)) as u32;
+            let a = (circle * 255.0) as u32;
+            px[(y * N + x) as usize] = (a << 24) | (v << 16) | (v << 8) | v;
+        }
+    }
+    let mask = CreateBitmap(N, N, 1, 1, None);
+    let info = ICONINFO { fIcon: BOOL(1), xHotspot: 0, yHotspot: 0, hbmMask: mask, hbmColor: color };
+    let icon = CreateIconIndirect(&info).unwrap_or_default();
+    let _ = DeleteObject(color);
+    let _ = DeleteObject(mask);
+    icon
+}
+
+unsafe fn add_tray(hwnd: HWND) {
+    let mut nid = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: 1,
+        uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
+        uCallbackMessage: WM_TRAY,
+        hIcon: make_icon(),
+        ..Default::default()
+    };
+    for (i, c) in "Claude Task Overlay".encode_utf16().enumerate() {
+        nid.szTip[i] = c;
+    }
+    let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+    let _ = DestroyIcon(nid.hIcon);
+}
+
+unsafe fn remove_tray(hwnd: HWND) {
+    let nid = NOTIFYICONDATAW { cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32, hWnd: hwnd, uID: 1, ..Default::default() };
+    let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+}
+
+unsafe fn show_menu(hwnd: HWND) {
+    let st = state::snapshot();
+    let std::result::Result::Ok(menu) = CreatePopupMenu() else { return };
+    let mut keep: Vec<Vec<u16>> = Vec::new(); // strings must outlive TrackPopupMenu
+
+    let header = wz("Projects");
+    let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, PCWSTR(header.as_ptr()));
+    keep.push(header);
+    if st.projects.is_empty() {
+        let none = wz("(none yet)");
+        let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, PCWSTR(none.as_ptr()));
+        keep.push(none);
+    }
+    for (i, p) in st.projects.iter().enumerate() {
+        let t = if p.title.is_empty() { p.name.clone() } else { p.title.clone() };
+        let label = wz(&if p.items.iter().any(|i| i.status == Status::Review) { format!("{t}  (i)") } else { t });
+        let flags = if p.hidden { MF_STRING } else { MF_STRING | MF_CHECKED };
+        let _ = AppendMenuW(menu, flags, CMD_PROJECT_BASE + i, PCWSTR(label.as_ptr()));
+        keep.push(label);
+    }
+    let _ = AppendMenuW(menu, MF_STRING, CMD_SHOW_ALL, w!("Show all"));
+    let _ = AppendMenuW(menu, MF_STRING, CMD_HIDE_ALL, w!("Hide all"));
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR(null()));
+
+    let submenu = |title: &str, list: &[i32], current: i32, base: usize, keep: &mut Vec<Vec<u16>>| {
+        if let std::result::Result::Ok(sub) = CreatePopupMenu() {
+            let mut values: Vec<i32> = list.to_vec();
+            if !values.contains(&current) {
+                values.push(current);
+                values.sort();
+            }
+            for v in values.iter() {
+                let label = wz(&format!("{v} px"));
+                let flags = if *v == current { MF_STRING | MF_CHECKED } else { MF_STRING };
+                let idx = list.iter().position(|x| x == v).unwrap_or(list.len());
+                let _ = AppendMenuW(sub, flags, base + idx, PCWSTR(label.as_ptr()));
+                keep.push(label);
+            }
+            let t = wz(title);
+            let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, PCWSTR(t.as_ptr()));
+            keep.push(t);
+        }
+    };
+    submenu("Edge spacing", &SPACINGS, st.margin, CMD_SPACING_BASE, &mut keep);
+    submenu("Snap radius", &SNAPS, st.snap, CMD_SNAP_BASE, &mut keep);
+
+    let ct = if st.click_through { MF_STRING | MF_CHECKED } else { MF_STRING };
+    let _ = AppendMenuW(menu, ct, CMD_CLICK_THROUGH, w!("Click-through"));
+    let _ = AppendMenuW(menu, MF_STRING, CMD_RESET_POS, w!("Reset positions"));
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR(null()));
+    let _ = AppendMenuW(menu, MF_STRING, CMD_QUIT, w!("Quit"));
+
+    let mut pt = POINT::default();
+    let _ = GetCursorPos(&mut pt);
+    let _ = SetForegroundWindow(hwnd);
+    let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, pt.x, pt.y, 0, hwnd, None);
+    let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
+    let _ = DestroyMenu(menu);
+    drop(keep);
+
+    let cmd = cmd.0 as usize;
+    {
+        let mut s = state::lock();
+        match cmd {
+            0 => return,
+            CMD_SHOW_ALL => s.projects.iter_mut().for_each(|p| {
+                p.hidden = false;
+                p.collapsed = None;
+            }),
+            CMD_HIDE_ALL => s.projects.iter_mut().for_each(|p| p.hidden = true),
+            CMD_CLICK_THROUGH => s.click_through = !s.click_through,
+            CMD_RESET_POS => {
+                for p in s.projects.iter_mut() {
+                    p.placement = None;
+                    p.collapsed = None;
+                    p.attach = None;
+                }
+            }
+            CMD_QUIT => {
+                drop(s);
+                state::save();
+                let _ = DestroyWindow(hwnd);
+                return;
+            }
+            c if (CMD_PROJECT_BASE..CMD_SPACING_BASE).contains(&c) => {
+                if let Some(p) = s.projects.get_mut(c - CMD_PROJECT_BASE) {
+                    p.hidden = !p.hidden;
+                    if !p.hidden {
+                        p.collapsed = None;
+                    }
+                }
+            }
+            c if (CMD_SPACING_BASE..CMD_SNAP_BASE).contains(&c) => {
+                if let Some(v) = SPACINGS.get(c - CMD_SPACING_BASE) {
+                    s.margin = *v;
+                }
+            }
+            c if c >= CMD_SNAP_BASE => {
+                if let Some(v) = SNAPS.get(c - CMD_SNAP_BASE) {
+                    s.snap = *v;
+                }
+            }
+            _ => return,
+        }
+    }
+    state::save();
+    refresh_all();
+}
+
+// ----------------------------------------------------------- card events
+
+fn lo16(l: isize) -> i32 {
+    (l & 0xFFFF) as u16 as i16 as i32
+}
+fn hi16(l: isize) -> i32 {
+    ((l >> 16) & 0xFFFF) as u16 as i16 as i32
+}
+
+unsafe fn visible_cards() -> Vec<(String, isize, RECT)> {
+    let st = state::snapshot();
+    let mut v = Vec::new();
+    for p in st.projects.iter().filter(|p| p.shown() && p.collapsed.is_none()) {
+        if let Some(h) = card_hwnd(&p.name) {
+            let mut r = RECT::default();
+            let _ = GetWindowRect(h, &mut r);
+            v.push((p.name.clone(), h.0 as isize, r));
+        }
+    }
+    v
+}
+
+/// Works out which cards ride along with the dragged one: everything glued below it, plus
+/// cards glued sideways on the side facing the monitor centre. The rest stay behind.
+unsafe fn begin_drag(hwnd: HWND) {
+    let Some(name) = name_of(hwnd) else { return };
+    let cards = visible_cards();
+    let Some((_, _, me)) = cards.iter().find(|c| c.0 == name).cloned() else { return };
+    let wa = wa_of_rect(&me);
+    // Left half of the screen: the centre is to the right, so side neighbours on the right come along.
+    let carry_right = (me.left + me.right) / 2 < (wa.left + wa.right) / 2;
+
+    let mut in_group = vec![name.clone()];
+    let mut members = Vec::new();
+    let mut queue = vec![me];
+    while let Some(cur) = queue.pop() {
+        for c in cards.iter() {
+            if in_group.contains(&c.0) {
+                continue;
+            }
+            let below = (c.2.top - cur.bottom).abs() <= 2 && (c.2.left - cur.left).abs() <= 4;
+            let side = (c.2.top - cur.top).abs() <= 4
+                && if carry_right { (c.2.left - cur.right).abs() <= 2 } else { (cur.left - c.2.right).abs() <= 2 };
+            if below || side {
+                members.push((c.0.clone(), c.1, c.2.left - me.left, c.2.top - me.top, c.2.right - c.2.left, c.2.bottom - c.2.top));
+                in_group.push(c.0.clone());
+                queue.push(c.2);
+            }
+        }
+    }
+    let others = cards.iter().filter(|c| !in_group.contains(&c.0)).map(|c| c.2).collect();
+    DRAG.with(|d| *d.borrow_mut() = Some(Drag { members, others }));
+}
+
+/// After a move: re-derive which cards are glued together (vertically and side by side)
+/// and store the result. Each glued group hangs off its top-left card.
+unsafe fn rebuild_chains(touched: &[String]) {
+    let st = state::snapshot();
+    let m = margin_px(st.margin);
+    let cards = visible_cards();
+    let n = cards.len();
+    let vert = |a: &RECT, b: &RECT| (a.bottom - b.top).abs() <= 2 && (a.left - b.left).abs() <= 4; // b below a
+    let horiz = |a: &RECT, b: &RECT| (a.right - b.left).abs() <= 2 && (a.top - b.top).abs() <= 4; // b right of a
+
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by_key(|&i| (cards[i].2.top, cards[i].2.left));
+    let mut seen = vec![false; n];
+    let mut updates: Vec<(String, Option<Attach>, Placement)> = Vec::new();
+
+    for &root in &order {
+        if seen[root] {
+            continue;
+        }
+        seen[root] = true;
+        let mut comp: Vec<(usize, Option<(usize, Rel)>)> = vec![(root, None)];
+        let mut qi = 0;
+        while qi < comp.len() {
+            let parent = comp[qi].0;
+            qi += 1;
+            let pr = cards[parent].2;
+            for j in 0..n {
+                if seen[j] {
+                    continue;
+                }
+                let r = cards[j].2;
+                let rel = if vert(&pr, &r) {
+                    Some(Rel::Below)
+                } else if vert(&r, &pr) {
+                    Some(Rel::Above)
+                } else if horiz(&pr, &r) {
+                    Some(Rel::Right)
+                } else if horiz(&r, &pr) {
+                    Some(Rel::Left)
+                } else {
+                    None
+                };
+                if let Some(rel) = rel {
+                    seen[j] = true;
+                    comp.push((j, Some((parent, rel))));
+                }
+            }
+        }
+        if !comp.iter().any(|(i, _)| touched.contains(&cards[*i].0)) {
+            continue;
+        }
+        for (i, par) in comp {
+            let (name, _, r) = &cards[i];
+            let (w, h) = (r.right - r.left, r.bottom - r.top);
+            let wa = wa_of_rect(r);
+            let (x, sx) = snap_axis(r.left, w, wa.left, wa.right, m, 1);
+            let (y, sy) = snap_axis(r.top, h, wa.top, wa.bottom, m, 1);
+            let pl = Placement {
+                x,
+                y,
+                h: match sx {
+                    -1 => HSnap::Left,
+                    1 => HSnap::Right,
+                    _ => HSnap::None,
+                },
+                v: match sy {
+                    -1 => VSnap::Top,
+                    1 => VSnap::Bottom,
+                    _ => VSnap::None,
+                },
+            };
+            let attach = par.map(|(p, rel)| Attach { to: cards[p].0.clone(), rel });
+            updates.push((name.clone(), attach, pl));
+        }
+    }
+    let mut s = state::lock();
+    for (name, attach, pl) in updates {
+        let p = s.project_mut(&name);
+        p.placement = Some(pl);
+        p.attach = attach;
+        p.collapsed = None;
+    }
+}
+
+unsafe fn finish_drag(hwnd: HWND) {
+    let Some(name) = name_of(hwnd) else { return };
+    let drag = DRAG.with(|d| d.borrow_mut().take());
+    let mut group = vec![name.clone()];
+    if let Some(d) = &drag {
+        group.extend(d.members.iter().map(|m| m.0.clone()));
+    }
+    let mut rects: Vec<(String, RECT)> = Vec::new();
+    for n in &group {
+        if let Some(h) = card_hwnd(n) {
+            let mut r = RECT::default();
+            let _ = GetWindowRect(h, &mut r);
+            rects.push((n.clone(), r));
+        }
+    }
+    let Some((_, r)) = rects.first().cloned() else { return };
+    let (w, h) = (r.right - r.left, r.bottom - r.top);
+    let wa = wa_of_rect(&r);
+    let m = margin_px(state::snapshot().margin);
+
+    // How far past each screen edge did the user drag it?
+    let over = [
+        (Edge::Left, (wa.left - r.left).max(0) as f32 / w as f32),
+        (Edge::Right, (r.right - wa.right).max(0) as f32 / w as f32),
+        (Edge::Top, (wa.top - r.top).max(0) as f32 / h as f32),
+        (Edge::Bottom, (r.bottom - wa.bottom).max(0) as f32 / h as f32),
+    ];
+    let (edge, ratio) = over.iter().copied().fold((Edge::Left, 0.0f32), |a, b| if b.1 > a.1 { b } else { a });
+
+    if ratio > 0.45 {
+        // Collapse the whole carried group into arrow tabs, placed where the cursor left the screen.
+        let mut cur = POINT::default();
+        let _ = GetCursorPos(&mut cur);
+        let mut s = state::lock();
+        for (n, rr) in &rects {
+            let (cw, ch) = (rr.right - rr.left, rr.bottom - rr.top);
+            let cy = rr.top.clamp(wa.top, (wa.bottom - ch).max(wa.top));
+            let cx = rr.left.clamp(wa.left, (wa.right - cw).max(wa.left));
+            let at_v = cur.y + ((rr.top + rr.bottom) / 2 - (r.top + r.bottom) / 2);
+            let at_h = cur.x + ((rr.left + rr.right) / 2 - (r.left + r.right) / 2);
+            let (at, pos, pl) = match edge {
+                Edge::Left => (at_v, wa.left, Placement { x: wa.left + m, y: cy, h: HSnap::Left, v: VSnap::None }),
+                Edge::Right => (at_v, wa.right, Placement { x: wa.right - cw - m, y: cy, h: HSnap::Right, v: VSnap::None }),
+                Edge::Top => (at_h, wa.top, Placement { x: cx, y: wa.top + m, h: HSnap::None, v: VSnap::Top }),
+                Edge::Bottom => (at_h, wa.bottom, Placement { x: cx, y: wa.bottom - ch - m, h: HSnap::None, v: VSnap::Bottom }),
+            };
+            let p = s.project_mut(n);
+            p.placement = Some(pl);
+            p.collapsed = Some(Collapsed { edge, at, pos });
+            p.attach = None;
+        }
+    } else {
+        rebuild_chains(&group);
+    }
+    state::save();
+}
+
+unsafe fn click_card(hwnd: HWND, x: i32, y: i32) {
+    let Some(name) = name_of(hwnd) else { return };
+    let st = state::snapshot();
+    let Some(p) = st.projects.iter().find(|p| p.name == name) else { return };
+    let pt = POINT { x, y };
+    let mut rc = RECT::default();
+    let _ = GetClientRect(hwnd, &mut rc);
+    let s = scale();
+    let hit_close = PtInRect(&close_rect(rc.right, s), pt).as_bool();
+    if p.collapsed.is_none() && !hit_close {
+        return;
+    }
+    {
+        let mut s = state::lock();
+        let p = s.project_mut(&name);
+        if p.collapsed.is_some() {
+            p.collapsed = None; // arrow clicked: bring the card back
+        } else {
+            p.hidden = true; // X clicked: hide; re-enable from the tray menu
+        }
+    }
+    state::save();
+    refresh_all();
+}
+
+// ----------------------------------------------------------------- window
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let is_main = hwnd.0 as isize == MAIN.load(Ordering::SeqCst);
+    match msg {
+        WM_REFRESH if is_main => {
+            refresh_all();
+            LRESULT(0)
+        }
+        WM_TIMER if is_main && wparam.0 == TIMER_SPIN => {
+            tick();
+            LRESULT(0)
+        }
+        WM_TRAY if is_main => {
+            match (lparam.0 & 0xFFFF) as u32 {
+                WM_LBUTTONUP => {
+                    {
+                        let mut s = state::lock();
+                        let any_shown = s.projects.iter().any(|p| p.shown());
+                        for p in s.projects.iter_mut() {
+                            if any_shown {
+                                p.hidden = true;
+                            } else {
+                                p.hidden = false;
+                                p.collapsed = None;
+                            }
+                        }
+                    }
+                    state::save();
+                    refresh_all();
+                }
+                WM_RBUTTONUP | WM_CONTEXTMENU => show_menu(hwnd),
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_NCHITTEST if !is_main => {
+            let mut pt = POINT { x: lo16(lparam.0), y: hi16(lparam.0) };
+            let _ = ScreenToClient(hwnd, &mut pt);
+            let mut rc = RECT::default();
+            let _ = GetClientRect(hwnd, &mut rc);
+            let name = name_of(hwnd);
+            let tab = {
+                let s = state::lock();
+                name.as_ref().and_then(|n| s.projects.iter().find(|p| &p.name == n)).map(|p| p.collapsed.is_some()).unwrap_or(false)
+            };
+            let sc = scale();
+            if tab || PtInRect(&close_rect(rc.right, sc), pt).as_bool() {
+                LRESULT(HTCLIENT as isize)
+            } else {
+                LRESULT(HTCAPTION as isize)
+            }
+        }
+        WM_LBUTTONUP if !is_main => {
+            click_card(hwnd, lo16(lparam.0), hi16(lparam.0));
+            LRESULT(0)
+        }
+        WM_ENTERSIZEMOVE if !is_main => {
+            DRAGGING.store(true, Ordering::Relaxed);
+            begin_drag(hwnd);
+            LRESULT(0)
+        }
+        WM_MOVING if !is_main => {
+            // live snapping: screen edges/corners (by the whole carried group) and other cards
+            let r = &mut *(lparam.0 as *mut RECT);
+            let (m, t) = {
+                let st = state::lock();
+                (margin_px(st.margin), (st.snap as f32 * scale()).round() as i32)
+            };
+            let drag = DRAG.with(|d| d.borrow().clone());
+            let (w, h) = (r.right - r.left, r.bottom - r.top);
+            let (mut gl, mut gt, mut gr, mut gb) = (r.left, r.top, r.right, r.bottom);
+            if let Some(d) = &drag {
+                for (_, _, dx, dy, mw, mh) in &d.members {
+                    gl = gl.min(r.left + dx);
+                    gt = gt.min(r.top + dy);
+                    gr = gr.max(r.left + dx + mw);
+                    gb = gb.max(r.top + dy + mh);
+                }
+            }
+            let wa = wa_of_rect(r);
+            let (nx, _) = snap_axis(gl, gr - gl, wa.left, wa.right, m, t);
+            let (ny, _) = snap_axis(gt, gb - gt, wa.top, wa.bottom, m, t);
+            let (mut ddx, mut ddy) = (nx - gl, ny - gt);
+            if let Some(d) = &drag {
+                for o in &d.others {
+                    if t > 0 && (gl - o.left).abs() <= t * 3 {
+                        if (gt - o.bottom).abs() <= t {
+                            ddy = o.bottom - gt;
+                            ddx = o.left - gl;
+                            break;
+                        }
+                        if (gb - o.top).abs() <= t {
+                            ddy = o.top - gb;
+                            ddx = o.left - gl;
+                            break;
+                        }
+                    }
+                    if t > 0 && (gt - o.top).abs() <= t * 3 {
+                        if (gr - o.left).abs() <= t {
+                            ddx = o.left - gr;
+                            ddy = o.top - gt;
+                            break;
+                        }
+                        if (gl - o.right).abs() <= t {
+                            ddx = o.right - gl;
+                            ddy = o.top - gt;
+                            break;
+                        }
+                    }
+                }
+            }
+            *r = RECT { left: r.left + ddx, top: r.top + ddy, right: r.left + ddx + w, bottom: r.top + ddy + h };
+            if let Some(d) = &drag {
+                for (_, hh, dx, dy, _, _) in &d.members {
+                    let _ = SetWindowPos(HWND(*hh as *mut c_void), HWND::default(), r.left + dx, r.top + dy, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER);
+                }
+            }
+            LRESULT(1)
+        }
+        WM_EXITSIZEMOVE if !is_main => {
+            DRAGGING.store(false, Ordering::Relaxed);
+            finish_drag(hwnd);
+            refresh_all();
+            LRESULT(0)
+        }
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_DESTROY if is_main => {
+            remove_tray(hwnd);
+            PostQuitMessage(0);
+            LRESULT(0)
+        }
+        m if is_main && m != 0 && m == TASKBAR_CREATED.load(Ordering::Relaxed) => {
+            add_tray(hwnd); // Explorer restarted
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+pub fn run() {
+    unsafe {
+        let _ = SetProcessDPIAware();
+        let input = GdiplusStartupInput { GdiplusVersion: 1, ..Default::default() };
+        let mut token = 0usize;
+        GdiplusStartup(&mut token, &input, null_mut());
+
+        let hinst = GetModuleHandleW(None).unwrap();
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(wndproc),
+            hInstance: hinst.into(),
+            lpszClassName: w!("ClaudeOverlayWindow"),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            ..Default::default()
+        };
+        RegisterClassW(&wc);
+        TASKBAR_CREATED.store(RegisterWindowMessageW(w!("TaskbarCreated")), Ordering::Relaxed);
+
+        // Hidden window that owns the tray icon and the animation timer.
+        let main = CreateWindowExW(WS_EX_TOOLWINDOW, w!("ClaudeOverlayWindow"), w!("Claude Overlay"), WS_POPUP, 0, 0, 0, 0, None, None, hinst, None)
+            .expect("create main window");
+        MAIN.store(main.0 as isize, Ordering::SeqCst);
+        add_tray(main);
+        refresh_all();
+
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        GdiplusShutdown(token);
+    }
+}
