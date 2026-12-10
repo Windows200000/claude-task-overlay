@@ -16,12 +16,14 @@ Written in Rust with the raw Win32 API and GDI+ (no UI framework). About 330 KB,
 - **Snapping**: cards snap to screen edges and corners (spacing is a setting) and to each
   other, left/right and top/bottom. Snapped cards merge visually (no border between them).
 - **Group drag**: dragging a card carries everything glued below it, plus side neighbours on
-  the side facing the monitor centre. The rest stay behind, so dragging a lower card splits
+  one side (tray menu, **Drag carries**: left or right). The rest stay behind, so dragging a lower card splits
   the stack.
 - **Collapse to an arrow**: drag a card off screen and it shrinks to a small pixel-art arrow
   where the cursor left the screen. Click the arrow to bring it back.
+- **Clickable**: click a done or review task to toggle it between the two. Buttons from
+  `wrap_up` highlight on hover.
 - **Tray menu**: show/hide per project, show/hide all, edge spacing, snap radius,
-  click-through, reset positions, quit.
+  drag carries, click-through, reset positions, quit.
 - **State survives restarts**: plans and positions are saved to `settings.json` next to the
   exe, and `--replace` hands over from a running instance without losing anything.
 
@@ -52,8 +54,8 @@ Then tell your sessions to use it, for example in `CLAUDE.md`:
 | Tool | Purpose |
 | --- | --- |
 | `update_plan` | `project`, `title` (required with `items`), `intro`, `items` (`content` + `status`: `pending`, `in_progress`, `completed`, `review`), `advance`, `done: [n]`, `start: n` |
-| `wrap_up` | `recap`, optional `ask` and `actions` (button labels); checks off the step in progress |
-| `overlay_control` | `show`, `hide`, `clear`, `click_through`, `move` (corner), `spacing`, `snap_radius`, `quit`; optional `project` |
+| `wrap_up` | `recap`, optional `ask` and `actions` (buttons: `label`, `keep`; with `keep: true` they stay after a click, otherwise question and buttons disappear); checks off the step in progress |
+| `overlay_control` | `show`, `hide`, `clear`, `click_through`, `move` (corner), `spacing`, `snap_radius`, `carry` (`side`: left/right), `answer` (read the clicked button), `wait_answer` (`timeout` seconds), `remove`, `quit`; optional `project` |
 
 Without a `project` the card is called `default`.
 

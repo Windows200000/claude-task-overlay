@@ -102,10 +102,14 @@ pub struct Project {
     pub recap: Option<String>,
     pub ask: Option<String>,
     pub actions: Vec<String>,
+    /// Parallel to `actions`: true = the buttons stay after a click, false = they disappear.
+    pub keep: Vec<bool>,
     pub hidden: bool,
     pub placement: Option<Placement>,
     pub collapsed: Option<Collapsed>,
     pub attach: Option<Attach>,
+    /// Label of the overlay button the user last clicked (handed to Claude with its next call).
+    pub answer: Option<String>,
 }
 
 impl Project {
@@ -118,10 +122,12 @@ impl Project {
             recap: None,
             ask: None,
             actions: Vec::new(),
+            keep: Vec::new(),
             hidden: false,
             placement: None,
             collapsed: None,
             attach: None,
+            answer: None,
         }
     }
 
@@ -139,6 +145,7 @@ impl Project {
         self.recap = None;
         self.ask = None;
         self.actions.clear();
+        self.keep.clear();
     }
 }
 
@@ -151,11 +158,13 @@ pub struct State {
     /// How close (logical px) a dragged card must get before it snaps to an edge or another card.
     pub snap: i32,
     pub corner: Corner,
+    /// Dragging a card also carries the cards glued to its right (false = to its left).
+    pub carry_right: bool,
 }
 
 impl State {
     const fn new() -> Self {
-        State { projects: Vec::new(), click_through: false, margin: DEFAULT_MARGIN, snap: DEFAULT_SNAP, corner: Corner::TopRight }
+        State { projects: Vec::new(), click_through: false, margin: DEFAULT_MARGIN, snap: DEFAULT_SNAP, corner: Corner::TopRight, carry_right: false }
     }
 
     pub fn project_mut(&mut self, name: &str) -> &mut Project {
@@ -175,6 +184,46 @@ pub fn lock() -> MutexGuard<'static, State> {
 
 pub fn snapshot() -> State {
     lock().clone()
+}
+
+/// Closes a project's card and closes the gap it leaves: the card glued to it takes over its
+/// slot (and its attachment), and the other cards glued to it stay glued to that card.
+pub fn close_project(st: &mut State, name: &str, set_hidden: bool) {
+    let (parent, placement) = match st.projects.iter().find(|p| p.name == name) {
+        Some(p) => (p.attach.clone(), p.placement),
+        None => return,
+    };
+    let children: Vec<(String, Rel)> = st
+        .projects
+        .iter()
+        .filter(|p| p.shown() && p.name != name)
+        .filter_map(|p| p.attach.as_ref().filter(|a| a.to == name).map(|a| (p.name.clone(), a.rel)))
+        .collect();
+    let successor = [Rel::Below, Rel::Right, Rel::Left, Rel::Above]
+        .iter()
+        .find_map(|r| children.iter().find(|(_, cr)| cr == r).map(|(n, _)| n.clone()));
+    if let Some(succ) = successor {
+        for (c, rel) in &children {
+            if *c != succ {
+                st.project_mut(c).attach = Some(Attach { to: succ.clone(), rel: *rel });
+            }
+        }
+        let s = st.project_mut(&succ);
+        match parent {
+            Some(a) => s.attach = Some(a),
+            None => {
+                s.attach = None;
+                s.placement = placement;
+            }
+        }
+    }
+    let p = st.project_mut(name);
+    if set_hidden {
+        p.hidden = true;
+    }
+    p.attach = None;
+    p.placement = None;
+    p.collapsed = None;
 }
 
 fn parse_status(s: &str) -> Option<Status> {
@@ -214,6 +263,7 @@ fn update_plan(args: &Value) -> Result<String, String> {
     let name = project_name(args);
     let mut st = lock();
     let p = st.project_mut(&name);
+    let clicked = p.answer.take();
     let mut shown_new = false;
 
     if let Some(items) = args.get("items") {
@@ -282,7 +332,11 @@ fn update_plan(args: &Value) -> Result<String, String> {
         p.items[k - 1].status = Status::InProgress;
     }
 
-    Ok(if shown_new { format!("Plan shown ({n} steps).") } else { describe(p) })
+    let mut msg = if shown_new { format!("Plan shown ({n} steps).") } else { describe(p) };
+    if let Some(a) = clicked {
+        msg.push_str(&format!(" The user clicked \"{a}\" in the overlay."));
+    }
+    Ok(msg)
 }
 
 fn wrap_up(args: &Value) -> Result<String, String> {
@@ -290,6 +344,7 @@ fn wrap_up(args: &Value) -> Result<String, String> {
     let name = project_name(args);
     let mut st = lock();
     let p = st.project_mut(&name);
+    let clicked = p.answer.take();
     for it in p.items.iter_mut() {
         if it.status == Status::InProgress {
             it.status = Status::Completed;
@@ -301,25 +356,30 @@ fn wrap_up(args: &Value) -> Result<String, String> {
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
         .map(str::to_string);
-    p.actions = args
+    let acts: Vec<(String, bool)> = args
         .get("actions")
         .and_then(Value::as_array)
         .map(|a| {
             a.iter()
-                .filter_map(|x| x.get("label").and_then(Value::as_str).or_else(|| x.as_str()))
-                .map(str::to_string)
+                .filter_map(|x| {
+                    let label = x.get("label").and_then(Value::as_str).or_else(|| x.as_str())?.to_string();
+                    Some((label, x.get("keep").and_then(Value::as_bool).unwrap_or(false)))
+                })
                 .take(2)
                 .collect()
         })
         .unwrap_or_default();
+    p.actions = acts.iter().map(|a| a.0.clone()).collect();
+    p.keep = acts.iter().map(|a| a.1).collect();
     if p.ask.is_none() {
         p.actions.clear();
+        p.keep.clear();
     }
-    Ok(if p.ask.is_some() {
-        "Next-step box shown with your question.".into()
-    } else {
-        "Recap shown; no question box (nothing pending).".into()
-    })
+    let mut msg: String = if p.ask.is_some() { "Next-step box shown with your question.".into() } else { "Recap shown; no question box (nothing pending).".into() };
+    if let Some(a) = clicked {
+        msg.push_str(&format!(" The user clicked \"{a}\" in the overlay."));
+    }
+    Ok(msg)
 }
 
 fn overlay_control(args: &Value) -> Result<String, String> {
@@ -334,21 +394,43 @@ fn overlay_control(args: &Value) -> Result<String, String> {
                 p.collapsed = None;
             }
         }
-        "hide" => {
-            for p in st.projects.iter_mut().filter(|p| hit(p)) {
-                p.hidden = true;
+        "hide" => match target {
+            Some(t) => close_project(&mut st, t, true),
+            None => st.projects.iter_mut().for_each(|p| p.hidden = true),
+        },
+        "remove" => {
+            let names: Vec<String> = st.projects.iter().filter(|p| hit(p)).map(|p| p.name.clone()).collect();
+            for n in &names {
+                close_project(&mut st, n, false);
             }
+            st.projects.retain(|p| !names.contains(&p.name));
         }
         "clear" => {
-            for p in st.projects.iter_mut().filter(|p| hit(p)) {
-                p.clear_content();
+            let names: Vec<String> = st.projects.iter().filter(|p| hit(p)).map(|p| p.name.clone()).collect();
+            for n in &names {
+                close_project(&mut st, n, false);
+                st.project_mut(n).clear_content();
             }
+        }
+        "answer" => {
+            let a = st.projects.iter().filter(|p| hit(p)).find_map(|p| p.answer.clone());
+            return Ok(match a {
+                Some(a) => format!("The user clicked \"{a}\" in the overlay."),
+                None => "No button clicked yet.".into(),
+            });
         }
         "quit" => {} // handled in call_tool after the state is saved
         "click_through" => st.click_through = args.get("enabled").and_then(Value::as_bool).unwrap_or(true),
         "spacing" => {
             let v = args.get("value").and_then(Value::as_i64).ok_or("spacing needs a value (0-64)")?;
             st.margin = v.clamp(0, 64) as i32;
+        }
+        "carry" => {
+            st.carry_right = match args.get("side").and_then(Value::as_str) {
+                Some("left") => false,
+                Some("right") => true,
+                _ => return Err("side must be left or right".into()),
+            };
         }
         "snap_radius" => {
             let v = args.get("value").and_then(Value::as_i64).ok_or("snap_radius needs a value (0-80)")?;
@@ -374,7 +456,35 @@ fn overlay_control(args: &Value) -> Result<String, String> {
     Ok(format!("Overlay: {action} done."))
 }
 
+/// Blocks until the user clicks a button on the project's card (or the timeout passes). Does not
+/// hold the state lock while waiting. The click is consumed, so it is reported only once.
+fn wait_answer(args: &Value) -> Result<String, String> {
+    let project = args.get("project").and_then(Value::as_str).map(str::to_string);
+    let secs = args.get("timeout").and_then(Value::as_u64).unwrap_or(60).clamp(1, 600);
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    loop {
+        {
+            let mut st = lock();
+            for p in st.projects.iter_mut().filter(|p| project.as_deref().map_or(true, |n| n == p.name)) {
+                if let Some(a) = p.answer.take() {
+                    drop(st);
+                    save();
+                    crate::ui::request_refresh();
+                    return Ok(format!("The user clicked \"{a}\" in the overlay."));
+                }
+            }
+        }
+        if std::time::Instant::now() >= end {
+            return Ok("No button clicked yet (timed out).".into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(150));
+    }
+}
+
 pub fn call_tool(name: &str, args: &Value) -> Result<String, String> {
+    if name == "overlay_control" && args.get("action").and_then(Value::as_str) == Some("wait_answer") {
+        return wait_answer(args);
+    }
     let r = match name {
         "update_plan" => update_plan(args),
         "wrap_up" => wrap_up(args),
@@ -462,7 +572,7 @@ pub fn save() {
             let items: Vec<Value> = p.items.iter().map(|i| json!({"content": i.content, "status": enc_status(i.status)})).collect();
             o.insert(
                 "content".into(),
-                json!({"title": p.title, "intro": p.intro, "items": items, "recap": p.recap, "ask": p.ask, "actions": p.actions}),
+                json!({"title": p.title, "intro": p.intro, "items": items, "recap": p.recap, "ask": p.ask, "actions": p.actions, "keep": p.keep}),
             );
         }
         if let Some(pl) = p.placement {
@@ -479,6 +589,7 @@ pub fn save() {
     let doc = json!({
         "margin": st.margin,
         "snap": st.snap,
+        "carry_right": st.carry_right,
         "click_through": st.click_through,
         "corner": enc_corner(st.corner),
         "projects": projects
@@ -499,6 +610,7 @@ pub fn load() {
     if let Some(v) = doc["snap"].as_i64() {
         st.snap = v.clamp(0, 80) as i32;
     }
+    st.carry_right = doc["carry_right"].as_bool().unwrap_or(false);
     st.click_through = doc["click_through"].as_bool().unwrap_or(false);
     st.corner = match doc["corner"].as_str() {
         Some("top_left") => Corner::TopLeft,
@@ -524,6 +636,7 @@ pub fn load() {
                 p.recap = c["recap"].as_str().map(str::to_string);
                 p.ask = c["ask"].as_str().map(str::to_string);
                 p.actions = c["actions"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
+                p.keep = c["keep"].as_array().map(|a| a.iter().map(|x| x.as_bool().unwrap_or(false)).collect()).unwrap_or_default();
             }
             if let Some(pl) = v.get("placement") {
                 p.placement = Some(Placement {

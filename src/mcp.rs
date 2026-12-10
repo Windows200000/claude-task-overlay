@@ -63,7 +63,7 @@ The recap is two or three short sentences (about 300 characters) saying what is 
             "actions": {
               "type": "array", "maxItems": 2,
               "description": "Button labels answering the ask, recommendation first.",
-              "items": {"type": "object", "properties": {"label": {"type": "string"}}, "required": ["label"]}
+              "items": {"type": "object", "properties": {"label": {"type": "string"}, "keep": {"type": "boolean", "description": "true: the buttons stay after a click. Default false: the question and buttons disappear once clicked."}}, "required": ["label"]}
             },
             "blocked": {"type": "boolean", "description": "True when your work stops until the user answers."}
           },
@@ -76,11 +76,13 @@ The recap is two or three short sentences (about 300 characters) saying what is 
         "inputSchema": {
           "type": "object",
           "properties": {
-            "action": {"type": "string", "enum": ["show", "hide", "clear", "click_through", "move", "spacing", "snap_radius", "quit"]},
+            "action": {"type": "string", "enum": ["show", "hide", "clear", "click_through", "move", "spacing", "snap_radius", "carry", "answer", "wait_answer", "remove", "quit"]},
             "project": {"type": "string", "description": "For show, hide, clear and move: limit to this project. Omit for all projects."},
             "value": {"type": "number", "description": "For spacing: gap to the screen edges in pixels (0-64). For snap_radius: how close a dragged card must get to snap, in pixels (0-80)."},
             "enabled": {"type": "boolean", "description": "For click_through: true lets mouse clicks pass through the overlay."},
-            "corner": {"type": "string", "enum": ["top_left", "top_right", "bottom_left", "bottom_right"], "description": "For move."}
+            "corner": {"type": "string", "enum": ["top_left", "top_right", "bottom_left", "bottom_right"], "description": "For move."},
+            "side": {"type": "string", "enum": ["left", "right"], "description": "For carry: which side neighbours move along when a card is dragged (cards below always do)."},
+            "timeout": {"type": "number", "description": "For wait_answer: seconds to wait (1-600, default 60). It returns the moment the user clicks a button, so run it in the background to be told immediately."}
           },
           "required": ["action"]
         }

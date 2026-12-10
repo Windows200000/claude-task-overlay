@@ -2,7 +2,7 @@
 //! icon with a project/spacing menu, edge snapping and collapse-to-arrow tabs.
 
 use crate::state::{self, Attach, Rel, Collapsed, Corner, Edge, HSnap, Placement, Project, State, Status, VSnap};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
@@ -13,12 +13,14 @@ use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Graphics::GdiPlus::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForSystem;
+use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const WM_TRAY: u32 = WM_APP + 1;
 const WM_REFRESH: u32 = WM_APP + 2;
 const TIMER_SPIN: usize = 1;
+const WM_MOUSELEAVE: u32 = 0x02A3;
 
 const CMD_HIDE_ALL: usize = 1;
 const CMD_SHOW_ALL: usize = 2;
@@ -29,6 +31,8 @@ const CMD_PROJECT_BASE: usize = 1000;
 const CMD_SPACING_BASE: usize = 2000;
 const SPACINGS: [i32; 8] = [0, 3, 5, 8, 12, 16, 24, 32];
 const CMD_SNAP_BASE: usize = 3000;
+const CMD_CARRY_LEFT: usize = 6;
+const CMD_CARRY_RIGHT: usize = 7;
 const SNAPS: [i32; 6] = [0, 7, 14, 21, 28, 42];
 
 const PIXEL_FORMAT_32BPP_PARGB: i32 = 0x000E_200B;
@@ -48,6 +52,22 @@ thread_local! {
     /// project name -> (merged with a card above, merged with a card below)
     static FLAGS: RefCell<HashMap<String, Merge>> = RefCell::new(HashMap::new());
     static DRAG: RefCell<Option<Drag>> = const { RefCell::new(None) };
+    /// the element under the mouse: (project name, element)
+    static HOVER: RefCell<Option<(String, Hover)>> = const { RefCell::new(None) };
+    /// project name -> action button rectangles (client px) from the last render
+    static PILLS: RefCell<HashMap<String, Vec<RECT>>> = RefCell::new(HashMap::new());
+    /// project name -> (item index, rectangle) of items that can be toggled (done <-> review)
+    static ITEMS: RefCell<HashMap<String, Vec<(usize, RECT)>>> = RefCell::new(HashMap::new());
+    static TRACKED: RefCell<Vec<isize>> = const { RefCell::new(Vec::new()) };
+}
+
+/// A clickable thing on a card.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Hover {
+    Close,
+    Tab,
+    Action(usize),
+    Item(usize),
 }
 
 /// State of a drag in progress: the cards carried along and the ones left behind.
@@ -108,6 +128,9 @@ struct Canvas {
     family: *mut GpFontFamily,
     fmt: *mut GpStringFormat,
     s: f32,
+    hover: Cell<Option<Hover>>,
+    pills: RefCell<Vec<RECT>>,
+    items: RefCell<Vec<(usize, RECT)>>,
 }
 
 impl Canvas {
@@ -118,7 +141,7 @@ impl Canvas {
         GdipCreateFontFamilyFromName(w!("Consolas"), null_mut(), &mut family);
         let mut fmt = null_mut();
         GdipStringFormatGetGenericTypographic(&mut fmt);
-        Canvas { g, family, fmt, s }
+        Canvas { g, family, fmt, s, hover: Cell::new(None), pills: RefCell::new(Vec::new()), items: RefCell::new(Vec::new()) }
     }
 
     unsafe fn free(self) {
@@ -257,7 +280,14 @@ impl Canvas {
                 shown.clone()
             };
             self.text(&name, f_small, argb(255, 120, 120, 120), pad, y + (hh - lh_small) / 2.0, width - 2.0 * pad - 20.0 * s, true);
-            let pen = self.pen(argb(255, 200, 200, 200), 1.3);
+            let hot = self.hover.get() == Some(Hover::Close);
+            if hot {
+                let mut hb = null_mut();
+                GdipCreateSolidFill(argb(255, 75, 75, 75), &mut hb);
+                GdipFillRectangle(self.g, hb as *mut GpBrush, close.left as f32, close.top as f32, (close.right - close.left) as f32, (close.bottom - close.top) as f32);
+                GdipDeleteBrush(hb as *mut GpBrush);
+            }
+            let pen = self.pen(if hot { argb(255, 255, 255, 255) } else { argb(255, 200, 200, 200) }, 1.3);
             let inset = 3.5 * s;
             let (l, t, r, b) = (close.left as f32 + inset, close.top as f32 + inset, close.right as f32 - inset, close.bottom as f32 - inset);
             GdipDrawLine(self.g, pen, l, t, r, b);
@@ -271,7 +301,16 @@ impl Canvas {
         }
 
         let lh = self.line_height(f_item);
-        for it in &p.items {
+        for (idx, it) in p.items.iter().enumerate() {
+            let toggle = matches!(it.status, Status::Completed | Status::Review);
+            if draw && toggle {
+                let ih = self.measure(&it.content, f_item, width - text_x - pad).Height.max(lh);
+                let rc = RECT { left: 0, top: (y - 2.0 * s) as i32, right: width as i32, bottom: (y + ih + 3.0 * s) as i32 };
+                self.items.borrow_mut().push((idx, rc));
+                if self.hover.get() == Some(Hover::Item(idx)) {
+                    self.fill_rounded(0.0, y - 2.0 * s, width, ih + 5.0 * s, 0.0, argb(255, 48, 48, 48), argb(255, 48, 48, 48));
+                }
+            }
             let color = match it.status {
                 Status::Completed => argb(255, 154, 154, 154),
                 Status::InProgress => argb(255, 255, 255, 255),
@@ -306,18 +345,23 @@ impl Canvas {
                     let pw = tw + 14.0 * s;
                     let ph = lh_small + 6.0 * s;
                     if draw {
+                        self.pills.borrow_mut().push(RECT { left: x as i32, top: y as i32, right: (x + pw) as i32, bottom: (y + ph) as i32 });
                         let primary = i == 0;
-                        self.fill_rounded(
-                            x,
-                            y,
-                            pw,
-                            ph,
-                            2.0 * s,
-                            if primary { argb(255, 232, 232, 232) } else { argb(255, 30, 30, 30) },
-                            if primary { argb(255, 232, 232, 232) } else { argb(255, 70, 70, 70) },
-                        );
-                        let c = if primary { argb(255, 24, 24, 24) } else { argb(255, 235, 235, 235) };
-                        self.text(label, f_small, c, x + 7.0 * s, y + 3.0 * s, pw, true);
+                        let hot = self.hover.get() == Some(Hover::Action(i));
+                        let chosen = p.answer.as_deref() == Some(label.as_str());
+                        let (fill, border, fg) = if chosen {
+                            (argb(255, 130, 220, 150), argb(255, 130, 220, 150), argb(255, 10, 30, 15))
+                        } else if primary {
+                            (if hot { argb(255, 255, 255, 255) } else { argb(255, 232, 232, 232) }, argb(255, 232, 232, 232), argb(255, 24, 24, 24))
+                        } else {
+                            (
+                                if hot { argb(255, 70, 70, 70) } else { argb(255, 30, 30, 30) },
+                                if hot { argb(255, 190, 190, 190) } else { argb(255, 70, 70, 70) },
+                                argb(255, 235, 235, 235),
+                            )
+                        };
+                        self.fill_rounded(x, y, pw, ph, 2.0 * s, fill, border);
+                        self.text(label, f_small, fg, x + 7.0 * s, y + 3.0 * s, pw, true);
                     }
                     x += pw + 5.0 * s;
                 }
@@ -397,7 +441,10 @@ unsafe fn render_card(hwnd: HWND, p: &Project, merge: Merge) -> (i32, i32) {
     mc.free();
     ReleaseDC(HWND::default(), screen);
 
+    let name = name_of(hwnd).unwrap_or_default();
+    let hover = hover_of(&name);
     with_surface(hwnd, width as i32, height as i32, s, &|c| {
+        c.hover.set(hover);
         let mut bg = null_mut();
         GdipCreateSolidFill(argb(185, 0, 0, 0), &mut bg);
         GdipFillRectangle(c.g, bg as *mut GpBrush, 0.0, 0.0, width, height);
@@ -419,6 +466,8 @@ unsafe fn render_card(hwnd: HWND, p: &Project, merge: Merge) -> (i32, i32) {
         }
         GdipDeletePen(edge);
         c.layout(p, width, true);
+        PILLS.with(|m| m.borrow_mut().insert(name.clone(), c.pills.borrow().clone()));
+        ITEMS.with(|m| m.borrow_mut().insert(name.clone(), c.items.borrow().clone()));
     });
     (width as i32, height as i32)
 }
@@ -435,6 +484,7 @@ fn arrow_filled(edge: Edge, x: i32, y: i32) -> bool {
 
 unsafe fn render_tab(hwnd: HWND, edge: Edge, review: bool) -> (i32, i32) {
     let s = scale();
+    let hot = hover_of(&name_of(hwnd).unwrap_or_default()) == Some(Hover::Tab);
     let cell = ((1.25 * s).round() as i32).max(2);
     let (gw, gh) = if matches!(edge, Edge::Left | Edge::Right) { (5, 9) } else { (9, 5) };
     let pad = 2 * cell;
@@ -442,14 +492,14 @@ unsafe fn render_tab(hwnd: HWND, edge: Edge, review: bool) -> (i32, i32) {
     with_surface(hwnd, tw, th, s, &|c| {
         GdipSetSmoothingMode(c.g, SmoothingModeNone);
         let mut bg = null_mut();
-        GdipCreateSolidFill(argb(200, 0, 0, 0), &mut bg);
+        GdipCreateSolidFill(if hot { argb(240, 45, 45, 45) } else { argb(200, 0, 0, 0) }, &mut bg);
         GdipFillRectangleI(c.g, bg as *mut GpBrush, 0, 0, tw, th);
         GdipDeleteBrush(bg as *mut GpBrush);
-        let pen = c.pen(argb(200, 120, 120, 120), 1.0 / s);
+        let pen = c.pen(if hot { argb(255, 255, 255, 255) } else { argb(200, 120, 120, 120) }, 1.0 / s);
         GdipDrawRectangleI(c.g, pen, 0, 0, tw - 1, th - 1);
         GdipDeletePen(pen);
         let mut fg = null_mut();
-        GdipCreateSolidFill(argb(255, 255, 255, 255), &mut fg);
+        GdipCreateSolidFill(if hot { argb(255, 255, 214, 120) } else { argb(255, 255, 255, 255) }, &mut fg);
         for gy in 0..gh {
             for gx in 0..gw {
                 if arrow_filled(edge, gx, gy) {
@@ -832,6 +882,13 @@ unsafe fn show_menu(hwnd: HWND) {
     submenu("Edge spacing", &SPACINGS, st.margin, CMD_SPACING_BASE, &mut keep);
     submenu("Snap radius", &SNAPS, st.snap, CMD_SNAP_BASE, &mut keep);
 
+    {
+        let sub = CreatePopupMenu().unwrap_or_default();
+        let (l, r) = if st.carry_right { (MF_STRING, MF_STRING | MF_CHECKED) } else { (MF_STRING | MF_CHECKED, MF_STRING) };
+        let _ = AppendMenuW(sub, l, CMD_CARRY_LEFT, w!("Left (right to left)"));
+        let _ = AppendMenuW(sub, r, CMD_CARRY_RIGHT, w!("Right (left to right)"));
+        let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, w!("Drag carries (besides below)"));
+    }
     let ct = if st.click_through { MF_STRING | MF_CHECKED } else { MF_STRING };
     let _ = AppendMenuW(menu, ct, CMD_CLICK_THROUGH, w!("Click-through"));
     let _ = AppendMenuW(menu, MF_STRING, CMD_RESET_POS, w!("Reset positions"));
@@ -857,6 +914,8 @@ unsafe fn show_menu(hwnd: HWND) {
             }),
             CMD_HIDE_ALL => s.projects.iter_mut().for_each(|p| p.hidden = true),
             CMD_CLICK_THROUGH => s.click_through = !s.click_through,
+            CMD_CARRY_LEFT => s.carry_right = false,
+            CMD_CARRY_RIGHT => s.carry_right = true,
             CMD_RESET_POS => {
                 for p in s.projects.iter_mut() {
                     p.placement = None;
@@ -871,10 +930,13 @@ unsafe fn show_menu(hwnd: HWND) {
                 return;
             }
             c if (CMD_PROJECT_BASE..CMD_SPACING_BASE).contains(&c) => {
-                if let Some(p) = s.projects.get_mut(c - CMD_PROJECT_BASE) {
-                    p.hidden = !p.hidden;
-                    if !p.hidden {
+                if let Some((name, hidden)) = s.projects.get(c - CMD_PROJECT_BASE).map(|p| (p.name.clone(), p.hidden)) {
+                    if hidden {
+                        let p = s.project_mut(&name);
+                        p.hidden = false;
                         p.collapsed = None;
+                    } else {
+                        state::close_project(&mut s, &name, true);
                     }
                 }
             }
@@ -918,14 +980,13 @@ unsafe fn visible_cards() -> Vec<(String, isize, RECT)> {
 }
 
 /// Works out which cards ride along with the dragged one: everything glued below it, plus
-/// cards glued sideways on the side facing the monitor centre. The rest stay behind.
+/// cards glued sideways on the configured side (default: to the left). The rest stay behind.
 unsafe fn begin_drag(hwnd: HWND) {
     let Some(name) = name_of(hwnd) else { return };
     let cards = visible_cards();
     let Some((_, _, me)) = cards.iter().find(|c| c.0 == name).cloned() else { return };
-    let wa = wa_of_rect(&me);
-    // Left half of the screen: the centre is to the right, so side neighbours on the right come along.
-    let carry_right = (me.left + me.right) / 2 < (wa.left + wa.right) / 2;
+    // Fixed direction (a setting), not dependent on where the card is on screen.
+    let carry_right = state::lock().carry_right;
 
     let mut in_group = vec![name.clone()];
     let mut members = Vec::new();
@@ -1085,32 +1146,107 @@ unsafe fn finish_drag(hwnd: HWND) {
             p.attach = None;
         }
     } else {
-        rebuild_chains(&group);
+        // Also re-derive every card that was chained (in either direction) to a dragged card, so
+        // cards left behind lose any stale attachment to it instead of jumping after it.
+        let st = state::snapshot();
+        let mut touched = group.clone();
+        let mut i = 0;
+        while i < touched.len() {
+            let cur = touched[i].clone();
+            i += 1;
+            for p in &st.projects {
+                let linked = p.attach.as_ref().map_or(false, |a| a.to == cur)
+                    || (p.name == cur && p.attach.is_some());
+                if linked && !touched.contains(&p.name) {
+                    touched.push(p.name.clone());
+                }
+                if p.name == cur {
+                    if let Some(a) = &p.attach {
+                        if !touched.contains(&a.to) {
+                            touched.push(a.to.clone());
+                        }
+                    }
+                }
+            }
+        }
+        rebuild_chains(&touched);
     }
     state::save();
 }
 
-unsafe fn click_card(hwnd: HWND, x: i32, y: i32) {
+fn hover_of(name: &str) -> Option<Hover> {
+    HOVER.with(|h| h.borrow().as_ref().filter(|(n, _)| n == name).map(|(_, e)| *e))
+}
+
+/// What clickable thing (if any) is at `pt` (client pixels) on this card?
+unsafe fn hit_element(hwnd: HWND, pt: POINT) -> Option<Hover> {
+    let name = name_of(hwnd)?;
+    let collapsed = state::lock().projects.iter().find(|p| p.name == name).map(|p| p.collapsed.is_some()).unwrap_or(false);
+    if collapsed {
+        return Some(Hover::Tab);
+    }
+    let mut rc = RECT::default();
+    let _ = GetClientRect(hwnd, &mut rc);
+    if PtInRect(&close_rect(rc.right, scale()), pt).as_bool() {
+        return Some(Hover::Close);
+    }
+    if let Some(i) = PILLS.with(|m| m.borrow().get(&name).and_then(|v| v.iter().position(|r| PtInRect(r, pt).as_bool()))) {
+        return Some(Hover::Action(i));
+    }
+    ITEMS.with(|m| m.borrow().get(&name).and_then(|v| v.iter().find(|(_, r)| PtInRect(r, pt).as_bool()).map(|(i, _)| Hover::Item(*i))))
+}
+
+/// Redraw one card (hover changed).
+unsafe fn rerender(hwnd: HWND) {
     let Some(name) = name_of(hwnd) else { return };
     let st = state::snapshot();
     let Some(p) = st.projects.iter().find(|p| p.name == name) else { return };
-    let pt = POINT { x, y };
-    let mut rc = RECT::default();
-    let _ = GetClientRect(hwnd, &mut rc);
-    let s = scale();
-    let hit_close = PtInRect(&close_rect(rc.right, s), pt).as_bool();
-    if p.collapsed.is_none() && !hit_close {
-        return;
-    }
-    {
-        let mut s = state::lock();
-        let p = s.project_mut(&name);
-        if p.collapsed.is_some() {
-            p.collapsed = None; // arrow clicked: bring the card back
-        } else {
-            p.hidden = true; // X clicked: hide; re-enable from the tray menu
+    match p.collapsed {
+        Some(c) => {
+            render_tab(hwnd, c.edge, p.items.iter().any(|i| i.status == Status::Review));
+        }
+        None => {
+            let f = FLAGS.with(|f| f.borrow().get(&name).copied()).unwrap_or(NO_MERGE);
+            render_card(hwnd, p, f);
         }
     }
+}
+
+unsafe fn click_card(hwnd: HWND, x: i32, y: i32) {
+    let Some(name) = name_of(hwnd) else { return };
+    let Some(el) = hit_element(hwnd, POINT { x, y }) else { return };
+    {
+        let mut s = state::lock();
+        match el {
+            Hover::Tab => s.project_mut(&name).collapsed = None, // arrow clicked: bring the card back
+            Hover::Close => state::close_project(&mut s, &name, true), // X clicked: hide; cards glued to it close the gap
+            Hover::Item(i) => {
+                // done <-> orange (needs review)
+                let p = s.project_mut(&name);
+                if let Some(it) = p.items.get_mut(i) {
+                    it.status = match it.status {
+                        Status::Completed => Status::Review,
+                        Status::Review => Status::Completed,
+                        o => o,
+                    };
+                }
+            }
+            Hover::Action(i) => {
+                // button clicked: Claude gets the label with its next update_plan/wrap_up result
+                let p = s.project_mut(&name);
+                if let Some(label) = p.actions.get(i).cloned() {
+                    let keep = p.keep.get(i).copied().unwrap_or(false);
+                    p.answer = Some(label);
+                    if !keep {
+                        p.ask = None;
+                        p.actions.clear();
+                        p.keep.clear();
+                    }
+                }
+            }
+        }
+    }
+    HOVER.with(|h| *h.borrow_mut() = None);
     state::save();
     refresh_all();
 }
@@ -1154,21 +1290,53 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_NCHITTEST if !is_main => {
             let mut pt = POINT { x: lo16(lparam.0), y: hi16(lparam.0) };
             let _ = ScreenToClient(hwnd, &mut pt);
-            let mut rc = RECT::default();
-            let _ = GetClientRect(hwnd, &mut rc);
-            let name = name_of(hwnd);
-            let tab = {
-                let s = state::lock();
-                name.as_ref().and_then(|n| s.projects.iter().find(|p| &p.name == n)).map(|p| p.collapsed.is_some()).unwrap_or(false)
-            };
-            let sc = scale();
-            if tab || PtInRect(&close_rect(rc.right, sc), pt).as_bool() {
+            if hit_element(hwnd, pt).is_some() {
                 LRESULT(HTCLIENT as isize)
             } else {
                 LRESULT(HTCAPTION as isize)
             }
         }
-        WM_LBUTTONUP if !is_main => {
+        WM_MOUSEMOVE if !is_main => {
+            let el = hit_element(hwnd, POINT { x: lo16(lparam.0), y: hi16(lparam.0) });
+            let name = name_of(hwnd).unwrap_or_default();
+            let new = el.map(|e| (name, e));
+            let changed = HOVER.with(|h| {
+                let ch = *h.borrow() != new;
+                *h.borrow_mut() = new;
+                ch
+            });
+            let key = hwnd.0 as isize;
+            if !TRACKED.with(|t| t.borrow().contains(&key)) {
+                let mut tme = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
+                let _ = TrackMouseEvent(&mut tme);
+                TRACKED.with(|t| t.borrow_mut().push(key));
+            }
+            if changed {
+                rerender(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE if !is_main => {
+            let key = hwnd.0 as isize;
+            TRACKED.with(|t| t.borrow_mut().retain(|k| *k != key));
+            let name = name_of(hwnd).unwrap_or_default();
+            if hover_of(&name).is_some() {
+                HOVER.with(|h| *h.borrow_mut() = None);
+                rerender(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_SETCURSOR if !is_main => {
+            let name = name_of(hwnd).unwrap_or_default();
+            if (lparam.0 & 0xFFFF) as u32 == HTCLIENT && hover_of(&name).is_some() {
+                if let std::result::Result::Ok(c) = LoadCursorW(None, IDC_HAND) {
+                    SetCursor(c);
+                }
+                return LRESULT(1);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_LBUTTONDOWN if !is_main => {
             click_card(hwnd, lo16(lparam.0), hi16(lparam.0));
             LRESULT(0)
         }
@@ -1196,37 +1364,40 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 }
             }
             let wa = wa_of_rect(r);
-            let (nx, _) = snap_axis(gl, gr - gl, wa.left, wa.right, m, t);
-            let (ny, _) = snap_axis(gt, gb - gt, wa.top, wa.bottom, m, t);
-            let (mut ddx, mut ddy) = (nx - gl, ny - gt);
+            // every edge of the dragged card and of the cards it carries may snap to the screen
+            // edges (keeping the margin) or to any edge of any other card (abutting or aligned)
+            let mut rects: Vec<(i32, i32, i32, i32)> = vec![(0, 0, w, h)];
             if let Some(d) = &drag {
+                for (_, _, dx, dy, mw, mh) in &d.members {
+                    rects.push((*dx, *dy, *dx + *mw, *dy + *mh));
+                }
+            }
+            fn consider(best: &mut Option<i32>, d: i32, t: i32) {
+                if d.abs() <= t && best.map_or(true, |b| d.abs() < b.abs()) {
+                    *best = Some(d);
+                }
+            }
+            let (mut bx, mut by): (Option<i32>, Option<i32>) = (None, None);
+            consider(&mut bx, wa.left + m - gl, t);
+            consider(&mut bx, wa.right - m - gr, t);
+            consider(&mut by, wa.top + m - gt, t);
+            consider(&mut by, wa.bottom - m - gb, t);
+            if let (Some(d), true) = (&drag, t > 0) {
                 for o in &d.others {
-                    if t > 0 && (gl - o.left).abs() <= t * 3 {
-                        if (gt - o.bottom).abs() <= t {
-                            ddy = o.bottom - gt;
-                            ddx = o.left - gl;
-                            break;
+                    for &(x0, y0, x1, y1) in &rects {
+                        let (l, tp, rr, b) = (r.left + x0, r.top + y0, r.left + x1, r.top + y1);
+                        for ox in [o.left, o.right] {
+                            consider(&mut bx, ox - l, t);
+                            consider(&mut bx, ox - rr, t);
                         }
-                        if (gb - o.top).abs() <= t {
-                            ddy = o.top - gb;
-                            ddx = o.left - gl;
-                            break;
-                        }
-                    }
-                    if t > 0 && (gt - o.top).abs() <= t * 3 {
-                        if (gr - o.left).abs() <= t {
-                            ddx = o.left - gr;
-                            ddy = o.top - gt;
-                            break;
-                        }
-                        if (gl - o.right).abs() <= t {
-                            ddx = o.right - gl;
-                            ddy = o.top - gt;
-                            break;
+                        for oy in [o.top, o.bottom] {
+                            consider(&mut by, oy - tp, t);
+                            consider(&mut by, oy - b, t);
                         }
                     }
                 }
             }
+            let (ddx, ddy) = (bx.unwrap_or(0), by.unwrap_or(0));
             *r = RECT { left: r.left + ddx, top: r.top + ddy, right: r.left + ddx + w, bottom: r.top + ddy + h };
             if let Some(d) = &drag {
                 for (_, hh, dx, dy, _, _) in &d.members {
