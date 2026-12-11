@@ -806,15 +806,15 @@ fn taskbar_is_light() -> bool {
 /// Returns None when the Claude app is not installed, then the drawn star is used.
 unsafe fn real_claude_icon(light: bool) -> Option<HICON> {
     const N: i32 = 32;
-    let base = std::path::Path::new(r"C:\Program Files\WindowsApps");
-    let dir = std::fs::read_dir(base)
-        .ok()?
-        .filter_map(|e| e.ok())
-        .find(|e| e.file_name().to_string_lossy().starts_with("Claude_"))?
-        .path()
-        .join("app")
-        .join("resources");
-    let file = dir.join(if light { "Tray-Win32.ico" } else { "Tray-Win32-Dark.ico" });
+    let name = if light { "Tray-Win32.ico" } else { "Tray-Win32-Dark.ico" };
+    // 1) next to the exe (copy Claude's two tray .ico files there), 2) the installed Claude app
+    let beside = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join(name)));
+    let installed = std::fs::read_dir(r"C:\Program Files\WindowsApps").ok().and_then(|rd| {
+        rd.filter_map(|e| e.ok())
+            .find(|e| e.file_name().to_string_lossy().starts_with("Claude_"))
+            .map(|e| e.path().join("app").join("resources").join(name))
+    });
+    let file = [beside, installed].into_iter().flatten().find(|p| p.exists())?;
     let wide: Vec<u16> = file.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
     let src = LoadImageW(None, PCWSTR(wide.as_ptr()), IMAGE_ICON, N, N, LR_LOADFROMFILE).ok()?;
     let src = HICON(src.0);
@@ -850,20 +850,25 @@ unsafe fn real_claude_icon(light: bool) -> Option<HICON> {
         let t = (((px_ - a.0) * vx + (py - a.1) * vy) / (vx * vx + vy * vy)).clamp(0.0, 1.0);
         ((px_ - a.0 - t * vx).powi(2) + (py - a.1 - t * vy).powi(2)).sqrt()
     };
-    let ck: u32 = if light { 255 } else { 0 }; // black on the white icon, white on the dark one
+    // bold check: black core (white on a light taskbar) with a thin outline of the opposite colour so it stands out
+    let (core, halo): (u32, u32) = if light { (255, 0) } else { (0, 255) };
+    let over = |px: &mut u32, col: u32, cov: f32| {
+        if cov <= 0.0 {
+            return;
+        }
+        let (sa, sr, sg, sb) = ((*px >> 24) & 255, (*px >> 16) & 255, (*px >> 8) & 255, *px & 255);
+        let a = (cov * 255.0) as u32;
+        let ra = a + (255 - a) * sa / 255;
+        let mix = |s: u32| ((col * a + s * (255 - a) * sa / 255) / ra.max(1)).min(255);
+        *px = (ra.min(255) << 24) | (mix(sr) << 16) | (mix(sg) << 8) | mix(sb);
+    };
     for y in 0..N {
         for x in 0..N {
             let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
-            let d = seg(fx, fy, (7.5, 16.0), (13.5, 22.5)).min(seg(fx, fy, (13.5, 22.5), (25.0, 9.0)));
-            let cov = (3.0 - d + 0.5).clamp(0.0, 1.0);
-            if cov > 0.0 {
-                let px = &mut buf[(y * N + x) as usize];
-                let (sa, sr, sg, sb) = ((*px >> 24) & 255, (*px >> 16) & 255, (*px >> 8) & 255, *px & 255);
-                let a = (cov * 255.0) as u32;
-                let mix = |s: u32| ((ck * a + s * (255 - a) * sa / 255) / (a + (255 - a) * sa / 255).max(1)).min(255);
-                let oa = (a + (255 - a) * sa / 255).min(255);
-                *px = (oa << 24) | (mix(sr) << 16) | (mix(sg) << 8) | mix(sb);
-            }
+            let d = seg(fx, fy, (6.5, 16.0), (13.5, 23.5)).min(seg(fx, fy, (13.5, 23.5), (26.0, 8.0)));
+            let px = &mut buf[(y * N + x) as usize];
+            over(px, halo, (5.6 - d + 0.5).clamp(0.0, 1.0));
+            over(px, core, (3.9 - d + 0.5).clamp(0.0, 1.0));
         }
     }
     let mut bits: *mut c_void = null_mut();
