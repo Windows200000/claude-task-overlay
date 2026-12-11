@@ -823,39 +823,30 @@ unsafe fn make_icon() -> HICON {
         let t = (((px_ - a.0) * vx + (py - a.1) * vy) / (vx * vx + vy * vy)).clamp(0.0, 1.0);
         ((px_ - a.0 - t * vx).powi(2) + (py - a.1 - t * vy).powi(2)).sqrt()
     };
-    // Claude-style starburst (white, thin dark outline so it reads on light and dark taskbars)
-    // with a small orange checklist badge in the corner.
-    let mut col = [0f32; 4]; // premultiplied r, g, b + alpha
-    fn put(col: &mut [f32; 4], c: (f32, f32, f32), a: f32) {
-        col[0] = c.0 * a + col[0] * (1.0 - a);
-        col[1] = c.1 * a + col[1] * (1.0 - a);
-        col[2] = c.2 * a + col[2] * (1.0 - a);
-        col[3] = a + col[3] * (1.0 - a);
-    }
+    // Claude starburst (12 tapered rays + solid centre) in white (dark on a light taskbar), no border.
+    // The tick is cut out of the middle of the star.
+    const ANG: [f32; 12] = [-118.0, -81.0, -50.0, -11.0, 11.0, 43.0, 61.0, 95.0, 123.0, 148.0, 183.0, 214.0];
+    const LEN: [f32; 12] = [0.96, 0.85, 0.86, 0.86, 0.86, 0.82, 0.82, 0.86, 0.84, 0.80, 0.88, 0.89];
     let light = taskbar_is_light();
-    const LENS: [f32; 12] = [15.0, 12.5, 14.5, 12.0, 15.0, 13.0, 14.5, 12.0, 15.0, 12.5, 14.0, 13.0];
+    let fg: u32 = if light { 30 } else { 250 };
     for y in 0..N {
         for x in 0..N {
             let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
-            col = [0.0; 4];
-            let mut dmin = 99.0f32;
-            for (k, len) in LENS.iter().enumerate() {
-                let ang = (k as f32) * std::f32::consts::PI / 6.0 - 1.5708;
-                let end = (16.0 + len * ang.cos(), 16.0 + len * ang.sin());
-                dmin = dmin.min(seg(fx, fy, (16.0, 16.0), end));
+            let (px_, py_) = (fx - 16.0, fy - 16.0);
+            let mut star = (3.6 - (px_ * px_ + py_ * py_).sqrt() + 0.5).clamp(0.0, 1.0);
+            for k in 0..12 {
+                let a = ANG[k].to_radians();
+                let len = LEN[k] * 15.6;
+                let (dx, dy) = (a.cos() * len, a.sin() * len);
+                let t = ((px_ * dx + py_ * dy) / (len * len)).clamp(0.0, 1.0);
+                let d = ((px_ - t * dx).powi(2) + (py_ - t * dy).powi(2)).sqrt();
+                let rad = 1.9 + (1.35 - 1.9) * t;
+                star = star.max((rad - d + 0.5).clamp(0.0, 1.0));
             }
-            let r = 1.45;
-            let (fg, halo) = if light { ((30.0, 30.0, 30.0), (245.0, 245.0, 245.0)) } else { ((250.0, 250.0, 250.0), (20.0, 20.0, 20.0)) };
-            put(&mut col, halo, (r + 1.0 - dmin + 0.5).clamp(0.0, 1.0) * 0.5);
-            put(&mut col, fg, (r - dmin + 0.5).clamp(0.0, 1.0));
-            let bd = ((fx - 24.5).powi(2) + (fy - 24.5).powi(2)).sqrt();
-            put(&mut col, (20.0, 20.0, 20.0), (7.6 - bd + 0.5).clamp(0.0, 1.0));
-            put(&mut col, (217.0, 119.0, 87.0), (6.5 - bd + 0.5).clamp(0.0, 1.0));
-            let chk = (seg(fx, fy, (21.0, 24.7), (23.4, 27.1)).min(seg(fx, fy, (23.4, 27.1), (28.0, 21.6))) - 1.1).clamp(0.0, 1.0);
-            put(&mut col, (255.0, 255.0, 255.0), (1.0 - chk) * (6.5 - bd + 0.5).clamp(0.0, 1.0));
-            let a = col[3];
-            let (r, g, b) = if a > 0.0 { ((col[0] / a) as u32, (col[1] / a) as u32, (col[2] / a) as u32) } else { (0, 0, 0) };
-            px[(y * N + x) as usize] = (((a * 255.0) as u32) << 24) | (r << 16) | (g << 8) | b;
+            let chk = seg(fx, fy, (8.8, 16.2), (13.6, 21.2)).min(seg(fx, fy, (13.6, 21.2), (23.6, 10.4)));
+            let cut = (1.55 - chk + 0.5).clamp(0.0, 1.0);
+            let a = (star * (1.0 - cut) * 255.0) as u32;
+            px[(y * N + x) as usize] = (a << 24) | (fg << 16) | (fg << 8) | fg;
         }
     }
     let mask = CreateBitmap(N, N, 1, 1, None);
