@@ -114,6 +114,8 @@ pub struct Project {
     pub notes: Vec<String>,
     /// The user changed the list (toggle/reorder) since a session last updated it: the next full replacement is refused once.
     pub user_dirty: bool,
+    /// Folded into another card's arrow (the leader): hidden until the leader's arrow is clicked.
+    pub collapsed_with: Option<String>,
     pub placement: Option<Placement>,
     pub collapsed: Option<Collapsed>,
     pub attach: Option<Attach>,
@@ -138,6 +140,7 @@ impl Project {
             listed: true,
             notes: Vec::new(),
             user_dirty: false,
+            collapsed_with: None,
             placement: None,
             collapsed: None,
             attach: None,
@@ -150,6 +153,9 @@ impl Project {
     }
 
     pub fn shown(&self) -> bool {
+        if self.collapsed_with.is_some() {
+            return false;
+        }
         !self.hidden && self.listed && self.has_content()
     }
 
@@ -240,6 +246,7 @@ pub fn close_project(st: &mut State, name: &str, set_hidden: bool) {
     p.attach = None;
     p.placement = None;
     p.collapsed = None;
+    p.collapsed_with = None;
 }
 
 fn parse_status(s: &str) -> Option<Status> {
@@ -288,6 +295,13 @@ pub fn sort_items(p: &mut Project) {
 /// Enforce the display order on every project (called before each redraw).
 pub fn normalize_order() {
     let mut st = lock();
+    // cards folded into a leader's arrow come back as soon as the leader is no longer collapsed
+    let open: Vec<String> = st.projects.iter().filter(|p| p.collapsed.is_some()).map(|p| p.name.clone()).collect();
+    for p in st.projects.iter_mut() {
+        if p.collapsed_with.as_ref().map_or(false, |l| !open.contains(l)) {
+            p.collapsed_with = None;
+        }
+    }
     for p in st.projects.iter_mut() {
         sort_items(p);
     }
@@ -320,6 +334,7 @@ fn update_plan(args: &Value) -> Result<String, String> {
         p.listed = true; // a session is using it again: back on screen and in the list
         p.hidden = false;
         p.collapsed = None;
+        p.collapsed_with = None;
     }
     let mut shown_new = false;
 
@@ -431,6 +446,7 @@ fn wrap_up(args: &Value) -> Result<String, String> {
         p.listed = true; // a session is using it again: back on screen and in the list
         p.hidden = false;
         p.collapsed = None;
+        p.collapsed_with = None;
     }
     for it in p.items.iter_mut() {
         if it.status == Status::InProgress {
@@ -493,6 +509,7 @@ fn overlay_control(args: &Value) -> Result<String, String> {
             for p in st.projects.iter_mut().filter(|p| hit(p)) {
                 p.hidden = false;
                 p.collapsed = None;
+                p.collapsed_with = None;
             }
         }
         "hide" => match target {
@@ -549,6 +566,7 @@ fn overlay_control(args: &Value) -> Result<String, String> {
             for p in st.projects.iter_mut().filter(|p| hit(p)) {
                 p.placement = None;
                 p.collapsed = None;
+                p.collapsed_with = None;
                 p.attach = None;
             }
         }
@@ -683,6 +701,9 @@ pub fn save() {
         if let Some(c) = p.collapsed {
             o.insert("collapsed".into(), json!({"edge": enc_edge(c.edge), "at": c.at, "pos": c.pos}));
         }
+        if let Some(l) = &p.collapsed_with {
+            o.insert("collapsed_with".into(), json!(l));
+        }
         if let Some(a) = &p.attach {
             o.insert("attach".into(), json!({"to": a.to, "rel": enc_rel(a.rel)}));
         }
@@ -725,6 +746,7 @@ pub fn load() {
             let p = st.project_mut(name);
             p.hidden = v["hidden"].as_bool().unwrap_or(false);
             p.listed = v["listed"].as_bool().unwrap_or(true);
+            p.collapsed_with = v["collapsed_with"].as_str().map(str::to_string);
             if let Some(c) = v.get("content") {
                 p.title = c["title"].as_str().unwrap_or("").to_string();
                 p.intro = c["intro"].as_str().unwrap_or("").to_string();

@@ -1501,8 +1501,15 @@ unsafe fn finish_drag(hwnd: HWND) {
             };
             let p = s.project_mut(n);
             p.placement = Some(pl);
-            p.collapsed = Some(Collapsed { edge, at, pos });
             p.attach = None;
+            if *n == name {
+                p.collapsed = Some(Collapsed { edge, at, pos });
+                p.collapsed_with = None;
+            } else {
+                // the rest of the group folds into the same single arrow
+                p.collapsed = None;
+                p.collapsed_with = Some(name.clone());
+            }
         }
     } else {
         // Also re-derive every card that was chained (in either direction) to a dragged card, so

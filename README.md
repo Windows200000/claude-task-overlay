@@ -19,7 +19,7 @@ Written in Rust with the raw Win32 API and GDI+ (no UI framework). About 330 KB,
   one side (tray menu, **Drag carries**: left or right). The rest stay behind, so dragging a lower card splits
   the stack.
 - **Collapse to an arrow**: drag a card off screen and it shrinks to a small pixel-art arrow
-  where the cursor left the screen. Click the arrow to bring it back.
+  where the cursor left the screen. Click the arrow to bring it back. Cards dragged off screen together fold into one arrow.
 - **Clickable**: click a done or review task to toggle it between the two. Buttons from
   `wrap_up` highlight on hover.
 - **Reorder and guard**: drag a pending task to reorder it. After you toggle or reorder a task, Claude's next full `update_plan` is refused once and returns the current list, so your change is not overwritten.
