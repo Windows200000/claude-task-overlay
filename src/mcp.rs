@@ -15,15 +15,14 @@ fn tools() -> Value {
     json!([
       {
         "name": "update_plan",
-        "description": "Keep the task list the overlay shows on the user's screen while you work. \
-Use it for every request that edits files or runs more than one command. \
-First call: {\"title\", \"intro\", \"items\"} (title is required: a quick short project title), the whole plan in order, short imperative phrases (at most ~7 words, no numbering), \
-the step you are starting \"in_progress\", the rest \"pending\". \
-Next step: {\"advance\": true} alongside the call that begins it (completes the in_progress step, starts the next pending one). \
-Out of order: {\"done\": [2], \"start\": 4} (1-based). \
-Plan changed: send {\"items\"} again, the new whole list. \
-Keep exactly one step in_progress while working and none when everything is done. \
-Never spend a message on this tool alone: send it in the same message as another tool call.",
+        "description": "Keep the task list the overlay shows on the user's screen while you work. Every request that edits files or runs more than one command gets one (implement-and-test, investigate-then-fix, anything the user listed); only a single-command answer or pure conversation does not. \
+Never spend a message on this tool alone: send it IN THE SAME MESSAGE as another tool call (in parallel), so it costs no extra round trip. \
+- First call: with the VERY FIRST tool call of the turn, even one that only reads or lists files: {\"title\", \"intro\", \"items\"}, the whole plan in order (title is required: a quick short project title), short imperative phrases (at most ~7 words, no numbering), the step you are starting \"in_progress\", the rest \"pending\". If you must look around first, make \"Look at how X is set up\" step one and refine the list once you know. \
+- Next step: {\"advance\": true} alongside the call that begins it (completes the in_progress step, starts the next pending one); after the last step, advance alongside wrap_up. \
+- Out of order: {\"done\": [2], \"start\": 4} (1-based). \
+- Plan changed, including right after the user interrupts or sends a new instruction mid-task: {\"items\"} again, the new whole list, so the shown list never shows an abandoned plan. \
+Keep exactly one step in_progress while working and none when everything is done. Do not also write the plan as a numbered list in your message: the overlay list is the plan. \
+The user can click a completed task in the overlay to turn it orange (needs review) and click an orange one to turn it done. That is a deliberate decision by the user: take it as given, never undo it, and never ask again about items they ticked off or left orange (the tool result tells you what they changed).",
         "inputSchema": {
           "type": "object",
           "properties": {
@@ -51,21 +50,19 @@ Never spend a message on this tool alone: send it in the same message as another
       },
       {
         "name": "wrap_up",
-        "description": "Call once when this turn's work is done, before your closing message. Checks off any step still in progress and shows a short recap under the list. \
-When the next move is the user's call, also pass one short question in `ask` and 1-2 buttons in `actions`; otherwise send the recap alone. \
-The recap is two or three short sentences (about 300 characters) saying what is now true and what is not done or not verified.",
+        "description": "Fill the \"next step\" box the overlay shows at the end of your turn: a two-or-three-sentence recap and, when this turn leaves the user a decision to make or a step to take, one question and buttons that answer it; a turn with nothing pending is the recap alone. Call it once in EVERY turn in which you kept a task list, changed files, ran commands, or completed multi-step work: when this turn's work is done, before any closing message (it also checks off the task list). Skip it for short answers and pure conversation. Your closing message is ordinary text right after this call, your answer to the user in full, which the recap never replaces. Buttons: by default the question and buttons disappear once the user clicks one; send {\"label\", \"keep\": true} to keep them on screen. A click is handed to you with your next update_plan or wrap_up result.",
         "inputSchema": {
           "type": "object",
           "properties": {
             "project": {"type": "string", "description": "Project name, as used in update_plan."},
-            "recap": {"type": "string", "description": "What is now true or changed, then where it stands."},
-            "ask": {"type": "string", "description": "The one decision for the user, at most 100 characters. Omit when nothing is pending."},
+            "recap": {"type": "string", "description": "Two or three short sentences (at most 300 characters): what is now true or changed, then where it stands, including what is not done or not verified. No recommendation here."},
+            "ask": {"type": "string", "description": "The one question (at most 100 characters) when the next move is the user's call: a choice of approach, a go-ahead, an approval. Just that one decision in one short sentence, with no reason or recommendation and without listing the options the buttons give. Omit it, and actions, when nothing waits on the user."},
             "actions": {
               "type": "array", "maxItems": 2,
-              "description": "Button labels answering the ask, recommendation first.",
+              "description": "1-2 buttons that answer the ask, recommendation first (the first is the primary button). Labels are 1-3 words, e.g. \"Yes, fix it\" or \"Not now\".",
               "items": {"type": "object", "properties": {"label": {"type": "string"}, "keep": {"type": "boolean", "description": "true: the buttons stay after a click. Default false: the question and buttons disappear once clicked."}}, "required": ["label"]}
             },
-            "blocked": {"type": "boolean", "description": "True when your work stops until the user answers."}
+            "blocked": {"type": "boolean", "description": "True when your work stops here until the user answers."}
           },
           "required": ["recap"]
         }

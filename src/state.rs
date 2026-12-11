@@ -105,6 +105,10 @@ pub struct Project {
     /// Parallel to `actions`: true = the buttons stay after a click, false = they disappear.
     pub keep: Vec<bool>,
     pub hidden: bool,
+    /// false = removed from the tray list (kept in the background; any session using the project brings it back).
+    pub listed: bool,
+    /// Things the user did in the overlay (e.g. toggled a task) that Claude gets told with its next call.
+    pub notes: Vec<String>,
     pub placement: Option<Placement>,
     pub collapsed: Option<Collapsed>,
     pub attach: Option<Attach>,
@@ -124,6 +128,8 @@ impl Project {
             actions: Vec::new(),
             keep: Vec::new(),
             hidden: false,
+            listed: true,
+            notes: Vec::new(),
             placement: None,
             collapsed: None,
             attach: None,
@@ -136,7 +142,7 @@ impl Project {
     }
 
     pub fn shown(&self) -> bool {
-        !self.hidden && self.has_content()
+        !self.hidden && self.listed && self.has_content()
     }
 
     fn clear_content(&mut self) {
@@ -264,6 +270,12 @@ fn update_plan(args: &Value) -> Result<String, String> {
     let mut st = lock();
     let p = st.project_mut(&name);
     let clicked = p.answer.take();
+    let notes = std::mem::take(&mut p.notes);
+    if !p.listed {
+        p.listed = true; // a session is using it again: back on screen and in the list
+        p.hidden = false;
+        p.collapsed = None;
+    }
     let mut shown_new = false;
 
     if let Some(items) = args.get("items") {
@@ -336,6 +348,10 @@ fn update_plan(args: &Value) -> Result<String, String> {
     if let Some(a) = clicked {
         msg.push_str(&format!(" The user clicked \"{a}\" in the overlay."));
     }
+    for n in &notes {
+        msg.push(' ');
+        msg.push_str(n);
+    }
     Ok(msg)
 }
 
@@ -345,6 +361,12 @@ fn wrap_up(args: &Value) -> Result<String, String> {
     let mut st = lock();
     let p = st.project_mut(&name);
     let clicked = p.answer.take();
+    let notes = std::mem::take(&mut p.notes);
+    if !p.listed {
+        p.listed = true; // a session is using it again: back on screen and in the list
+        p.hidden = false;
+        p.collapsed = None;
+    }
     for it in p.items.iter_mut() {
         if it.status == Status::InProgress {
             it.status = Status::Completed;
@@ -378,6 +400,10 @@ fn wrap_up(args: &Value) -> Result<String, String> {
     let mut msg: String = if p.ask.is_some() { "Next-step box shown with your question.".into() } else { "Recap shown; no question box (nothing pending).".into() };
     if let Some(a) = clicked {
         msg.push_str(&format!(" The user clicked \"{a}\" in the overlay."));
+    }
+    for n in &notes {
+        msg.push(' ');
+        msg.push_str(n);
     }
     Ok(msg)
 }
@@ -568,6 +594,7 @@ pub fn save() {
         }
         let mut o = Map::new();
         o.insert("hidden".into(), json!(p.hidden));
+        o.insert("listed".into(), json!(p.listed));
         if p.has_content() {
             let items: Vec<Value> = p.items.iter().map(|i| json!({"content": i.content, "status": enc_status(i.status)})).collect();
             o.insert(
@@ -622,6 +649,7 @@ pub fn load() {
         for (name, v) in obj {
             let p = st.project_mut(name);
             p.hidden = v["hidden"].as_bool().unwrap_or(false);
+            p.listed = v["listed"].as_bool().unwrap_or(true);
             if let Some(c) = v.get("content") {
                 p.title = c["title"].as_str().unwrap_or("").to_string();
                 p.intro = c["intro"].as_str().unwrap_or("").to_string();

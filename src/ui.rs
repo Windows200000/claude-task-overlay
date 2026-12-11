@@ -279,7 +279,7 @@ impl Canvas {
             } else {
                 shown.clone()
             };
-            self.text(&name, f_small, argb(255, 120, 120, 120), pad, y + (hh - lh_small) / 2.0, width - 2.0 * pad - 20.0 * s, true);
+            self.text(&name, f_small, argb(255, 245, 245, 245), pad, y + (hh - lh_small) / 2.0, width - 2.0 * pad - 20.0 * s, true);
             let hot = self.hover.get() == Some(Hover::Close);
             if hot {
                 let mut hb = null_mut();
@@ -795,15 +795,34 @@ unsafe fn make_icon() -> HICON {
         let t = (((px_ - a.0) * vx + (py - a.1) * vy) / (vx * vx + vy * vy)).clamp(0.0, 1.0);
         ((px_ - a.0 - t * vx).powi(2) + (py - a.1 - t * vy).powi(2)).sqrt()
     };
+    // Claude-style starburst (orange) with a small checklist badge (dark disc, white tick).
+    let mut col = [0f32; 4]; // premultiplied r, g, b + alpha
+    fn put(col: &mut [f32; 4], c: (f32, f32, f32), a: f32) {
+        col[0] = c.0 * a + col[0] * (1.0 - a);
+        col[1] = c.1 * a + col[1] * (1.0 - a);
+        col[2] = c.2 * a + col[2] * (1.0 - a);
+        col[3] = a + col[3] * (1.0 - a);
+    }
     for y in 0..N {
         for x in 0..N {
             let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
-            let d = ((fx - 16.0).powi(2) + (fy - 16.0).powi(2)).sqrt();
-            let circle = (15.0 - d + 0.5).clamp(0.0, 1.0);
-            let check = (seg(fx, fy, (9.0, 17.0), (14.0, 22.0)).min(seg(fx, fy, (14.0, 22.0), (23.5, 10.5))) - 1.6).clamp(0.0, 1.0);
-            let v = (235.0 * check + 30.0 * (1.0 - check)) as u32;
-            let a = (circle * 255.0) as u32;
-            px[(y * N + x) as usize] = (a << 24) | (v << 16) | (v << 8) | v;
+            col = [0.0; 4];
+            let mut star = 0f32;
+            for k in 0..12 {
+                let ang = (k as f32) * std::f32::consts::PI / 6.0 + 0.12;
+                let len = if k % 2 == 0 { 14.5 } else { 11.0 };
+                let end = (14.5 + len * ang.cos(), 14.5 + len * ang.sin());
+                let d = seg(fx, fy, (14.5, 14.5), end);
+                star = star.max((1.9 - d + 0.5).clamp(0.0, 1.0));
+            }
+            put(&mut col, (217.0, 119.0, 87.0), star);
+            let bd = ((fx - 23.0).powi(2) + (fy - 23.0).powi(2)).sqrt();
+            put(&mut col, (22.0, 22.0, 22.0), (9.0 - bd + 0.5).clamp(0.0, 1.0));
+                        let chk = (seg(fx, fy, (18.5, 23.0), (21.8, 26.2)).min(seg(fx, fy, (21.8, 26.2), (27.5, 19.5))) - 1.1).clamp(0.0, 1.0);
+            put(&mut col, (245.0, 245.0, 245.0), 1.0 - chk);
+            let a = col[3];
+            let (r, g, b) = if a > 0.0 { ((col[0] / a) as u32, (col[1] / a) as u32, (col[2] / a) as u32) } else { (0, 0, 0) };
+            px[(y * N + x) as usize] = (((a * 255.0) as u32) << 24) | (r << 16) | (g << 8) | b;
         }
     }
     let mask = CreateBitmap(N, N, 1, 1, None);
@@ -836,125 +855,307 @@ unsafe fn remove_tray(hwnd: HWND) {
     let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
 }
 
-unsafe fn show_menu(hwnd: HWND) {
-    let st = state::snapshot();
-    let std::result::Result::Ok(menu) = CreatePopupMenu() else { return };
-    let mut keep: Vec<Vec<u16>> = Vec::new(); // strings must outlive TrackPopupMenu
+// ----------------------------------------------------------- tray menu (own window, terminal style)
 
-    let header = wz("Projects");
-    let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, PCWSTR(header.as_ptr()));
-    keep.push(header);
-    if st.projects.is_empty() {
-        let none = wz("(none yet)");
-        let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, PCWSTR(none.as_ptr()));
-        keep.push(none);
-    }
-    for (i, p) in st.projects.iter().enumerate() {
-        let t = if p.title.is_empty() { p.name.clone() } else { p.title.clone() };
-        let label = wz(&if p.items.iter().any(|i| i.status == Status::Review) { format!("{t}  (i)") } else { t });
-        let flags = if p.hidden { MF_STRING } else { MF_STRING | MF_CHECKED };
-        let _ = AppendMenuW(menu, flags, CMD_PROJECT_BASE + i, PCWSTR(label.as_ptr()));
-        keep.push(label);
-    }
-    let _ = AppendMenuW(menu, MF_STRING, CMD_SHOW_ALL, w!("Show all"));
-    let _ = AppendMenuW(menu, MF_STRING, CMD_HIDE_ALL, w!("Hide all"));
-    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR(null()));
+#[derive(Clone, PartialEq)]
+enum MenuAct {
+    Project(String),
+    Unlist(String),
+    ShowAll,
+    HideAll,
+    Spacing(i32),
+    Snap(i32),
+    Carry(bool),
+    ClickThrough,
+    Reset,
+    Quit,
+}
 
-    let submenu = |title: &str, list: &[i32], current: i32, base: usize, keep: &mut Vec<Vec<u16>>| {
-        if let std::result::Result::Ok(sub) = CreatePopupMenu() {
-            let mut values: Vec<i32> = list.to_vec();
-            if !values.contains(&current) {
-                values.push(current);
-                values.sort();
-            }
-            for v in values.iter() {
-                let label = wz(&format!("{v} px"));
-                let flags = if *v == current { MF_STRING | MF_CHECKED } else { MF_STRING };
-                let idx = list.iter().position(|x| x == v).unwrap_or(list.len());
-                let _ = AppendMenuW(sub, flags, base + idx, PCWSTR(label.as_ptr()));
-                keep.push(label);
-            }
-            let t = wz(title);
-            let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, PCWSTR(t.as_ptr()));
-            keep.push(t);
-        }
+#[derive(Clone)]
+enum MenuKind {
+    Label(String),
+    Project { name: String, shown: bool, review: bool },
+    X,
+    Chip(String, bool),
+    Check(String, bool),
+    Plain(String),
+    Sep,
+}
+
+struct MenuItem {
+    rc: RECT,
+    act: Option<MenuAct>,
+    kind: MenuKind,
+}
+
+thread_local! {
+    static MENU: RefCell<Vec<MenuItem>> = const { RefCell::new(Vec::new()) };
+    static MENU_HOVER: Cell<Option<usize>> = const { Cell::new(None) };
+    static MENU_ANCHOR: Cell<(i32, i32)> = const { Cell::new((0, 0)) };
+    static MENU_TRACKED: Cell<bool> = const { Cell::new(false) };
+    static MENU_ACTIVE: Cell<bool> = const { Cell::new(false) };
+}
+static MENU_WND: AtomicIsize = AtomicIsize::new(0);
+
+fn menu_items(st: &State, s: f32) -> (i32, i32, Vec<MenuItem>) {
+    let w = (292.0 * s) as i32;
+    let rh = (22.0 * s) as i32;
+    let pad = (8.0 * s) as i32;
+    let mut y = pad;
+    let mut v: Vec<MenuItem> = Vec::new();
+    let r = |l: i32, t: i32, rr: i32, b: i32| RECT { left: l, top: t, right: rr, bottom: b };
+    let label = |v: &mut Vec<MenuItem>, y: &mut i32, t: &str| {
+        v.push(MenuItem { rc: r(0, *y, w, *y + rh), act: None, kind: MenuKind::Label(t.to_string()) });
+        *y += rh;
     };
-    submenu("Edge spacing", &SPACINGS, st.margin, CMD_SPACING_BASE, &mut keep);
-    submenu("Snap radius", &SNAPS, st.snap, CMD_SNAP_BASE, &mut keep);
+    let sep = |v: &mut Vec<MenuItem>, y: &mut i32| {
+        v.push(MenuItem { rc: r(pad, *y + pad / 2, w - pad, *y + pad / 2 + 1), act: None, kind: MenuKind::Sep });
+        *y += pad;
+    };
 
-    {
-        let sub = CreatePopupMenu().unwrap_or_default();
-        let (l, r) = if st.carry_right { (MF_STRING, MF_STRING | MF_CHECKED) } else { (MF_STRING | MF_CHECKED, MF_STRING) };
-        let _ = AppendMenuW(sub, l, CMD_CARRY_LEFT, w!("Left (right to left)"));
-        let _ = AppendMenuW(sub, r, CMD_CARRY_RIGHT, w!("Right (left to right)"));
-        let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, w!("Drag carries (besides below)"));
+    label(&mut v, &mut y, "projects");
+    let mut any = false;
+    for p in st.projects.iter().filter(|p| p.listed && p.has_content()) {
+        any = true;
+        let review = p.items.iter().any(|i| i.status == Status::Review);
+        let shown = if p.title.is_empty() { p.name.clone() } else { p.title.clone() };
+        let name: String = if shown.chars().count() > 26 { shown.chars().take(25).chain(Some('…')).collect() } else { shown };
+        v.push(MenuItem { rc: r(0, y, w - rh, y + rh), act: Some(MenuAct::Project(p.name.clone())), kind: MenuKind::Project { name, shown: !p.hidden, review } });
+        v.push(MenuItem { rc: r(w - rh, y, w, y + rh), act: Some(MenuAct::Unlist(p.name.clone())), kind: MenuKind::X });
+        y += rh;
     }
-    let ct = if st.click_through { MF_STRING | MF_CHECKED } else { MF_STRING };
-    let _ = AppendMenuW(menu, ct, CMD_CLICK_THROUGH, w!("Click-through"));
-    let _ = AppendMenuW(menu, MF_STRING, CMD_RESET_POS, w!("Reset positions"));
-    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR(null()));
-    let _ = AppendMenuW(menu, MF_STRING, CMD_QUIT, w!("Quit"));
+    if !any {
+        label(&mut v, &mut y, "  (none)");
+    }
+    sep(&mut v, &mut y);
+    v.push(MenuItem { rc: r(0, y, w / 2, y + rh), act: Some(MenuAct::ShowAll), kind: MenuKind::Plain("show all".into()) });
+    v.push(MenuItem { rc: r(w / 2, y, w, y + rh), act: Some(MenuAct::HideAll), kind: MenuKind::Plain("hide all".into()) });
+    y += rh;
+    sep(&mut v, &mut y);
 
-    let mut pt = POINT::default();
-    let _ = GetCursorPos(&mut pt);
-    let _ = SetForegroundWindow(hwnd);
-    let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, pt.x, pt.y, 0, hwnd, None);
-    let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
-    let _ = DestroyMenu(menu);
-    drop(keep);
+    let cw = (w - 2 * pad) / 8;
+    let chips = |v: &mut Vec<MenuItem>, y: &mut i32, items: Vec<(String, MenuAct, bool)>, mult: i32| {
+        for (i, (t, a, sel)) in items.into_iter().enumerate() {
+            let l = pad + i as i32 * cw * mult;
+            v.push(MenuItem { rc: r(l, *y, l + cw * mult - (3.0 * s) as i32, *y + rh), act: Some(a), kind: MenuKind::Chip(t, sel) });
+        }
+        *y += rh;
+    };
+    label(&mut v, &mut y, "edge spacing (px)");
+    chips(&mut v, &mut y, SPACINGS.iter().map(|x| (x.to_string(), MenuAct::Spacing(*x), *x == st.margin)).collect(), 1);
+    label(&mut v, &mut y, "snap radius (px)");
+    chips(&mut v, &mut y, SNAPS.iter().map(|x| (x.to_string(), MenuAct::Snap(*x), *x == st.snap)).collect(), 1);
+    label(&mut v, &mut y, "drag also carries");
+    chips(
+        &mut v,
+        &mut y,
+        vec![("left".into(), MenuAct::Carry(false), !st.carry_right), ("right".into(), MenuAct::Carry(true), st.carry_right)],
+        2,
+    );
+    sep(&mut v, &mut y);
+    v.push(MenuItem { rc: r(0, y, w, y + rh), act: Some(MenuAct::ClickThrough), kind: MenuKind::Check("click-through".into(), st.click_through) });
+    y += rh;
+    v.push(MenuItem { rc: r(0, y, w, y + rh), act: Some(MenuAct::Reset), kind: MenuKind::Plain("reset positions".into()) });
+    y += rh;
+    v.push(MenuItem { rc: r(0, y, w, y + rh), act: Some(MenuAct::Quit), kind: MenuKind::Plain("quit".into()) });
+    y += rh;
+    (w, y + pad, v)
+}
 
-    let cmd = cmd.0 as usize;
+unsafe fn render_menu(hwnd: HWND) {
+    let s = scale();
+    let st = state::snapshot();
+    let (w, h, items) = menu_items(&st, s);
+    let (ax, ay) = MENU_ANCHOR.with(|a| a.get());
+    let wa = wa_at(ax, ay);
+    let x = (ax - w).clamp(wa.left, (wa.right - w).max(wa.left));
+    let y = (ay - h).clamp(wa.top, (wa.bottom - h).max(wa.top));
+    let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
+    let hover = MENU_HOVER.with(|c| c.get());
+    with_surface(hwnd, w, h, s, &|c| {
+        c.fill_rounded(0.0, 0.0, w as f32, h as f32, 0.0, argb(240, 10, 10, 10), argb(255, 85, 85, 85));
+        let f = c.font(11.5, false);
+        let lh = c.line_height(f);
+        let px = 8.0 * s;
+        for (i, it) in items.iter().enumerate() {
+            let hot = hover == Some(i) && it.act.is_some();
+            let (l, t, rr, b) = (it.rc.left as f32, it.rc.top as f32, it.rc.right as f32, it.rc.bottom as f32);
+            let ty = t + ((b - t) - lh) / 2.0;
+            let row_bg = |col: u32| c.fill_rounded(l, t, rr - l, b - t, 0.0, col, col);
+            match &it.kind {
+                MenuKind::Label(tx) => {
+                    c.text(tx, f, argb(255, 125, 125, 125), l + px, ty, rr - l, true);
+                }
+                MenuKind::Project { name, shown, review } => {
+                    if hot {
+                        row_bg(argb(255, 48, 48, 48));
+                    }
+                    let tx = format!("[{}] {}{}", if *shown { "x" } else { " " }, name, if *review { "  (i)" } else { "" });
+                    let col = if *shown { argb(255, 240, 240, 240) } else { argb(255, 135, 135, 135) };
+                    c.text(&tx, f, col, l + px, ty, rr - l - px, true);
+                }
+                MenuKind::X => {
+                    if hot {
+                        row_bg(argb(255, 80, 80, 80));
+                    }
+                    let pen = c.pen(if hot { argb(255, 255, 255, 255) } else { argb(255, 190, 190, 190) }, 1.3);
+                    let (cx, cy, d) = ((l + rr) / 2.0, (t + b) / 2.0, 4.0 * s);
+                    GdipDrawLine(c.g, pen, cx - d, cy - d, cx + d, cy + d);
+                    GdipDrawLine(c.g, pen, cx - d, cy + d, cx + d, cy - d);
+                    GdipDeletePen(pen);
+                }
+                MenuKind::Chip(tx, sel) => {
+                    let fill = if *sel { argb(255, 232, 232, 232) } else if hot { argb(255, 62, 62, 62) } else { argb(255, 26, 26, 26) };
+                    let border = if *sel { argb(255, 232, 232, 232) } else { argb(255, 75, 75, 75) };
+                    c.fill_rounded(l, t + 2.0 * s, rr - l, b - t - 4.0 * s, 1.0 * s, fill, border);
+                    let tw = c.measure(tx, f, 1000.0).Width;
+                    let fg = if *sel { argb(255, 20, 20, 20) } else { argb(255, 225, 225, 225) };
+                    c.text(tx, f, fg, l + ((rr - l) - tw) / 2.0, ty, rr - l, true);
+                }
+                MenuKind::Check(tx, on) => {
+                    if hot {
+                        row_bg(argb(255, 48, 48, 48));
+                    }
+                    c.text(&format!("[{}] {}", if *on { "x" } else { " " }, tx), f, argb(255, 235, 235, 235), l + px, ty, rr - l, true);
+                }
+                MenuKind::Plain(tx) => {
+                    if hot {
+                        row_bg(argb(255, 48, 48, 48));
+                    }
+                    c.text(tx, f, argb(255, 235, 235, 235), l + px, ty, rr - l, true);
+                }
+                MenuKind::Sep => {
+                    let pen = c.pen(argb(255, 60, 60, 60), 1.0);
+                    GdipDrawLine(c.g, pen, l, t, rr, t);
+                    GdipDeletePen(pen);
+                }
+            }
+        }
+    });
+    MENU.with(|m| *m.borrow_mut() = items);
+}
+
+unsafe fn menu_act(hwnd: HWND, a: MenuAct) {
+    let mut quit = false;
     {
         let mut s = state::lock();
-        match cmd {
-            0 => return,
-            CMD_SHOW_ALL => s.projects.iter_mut().for_each(|p| {
+        match a {
+            MenuAct::Project(n) => {
+                if let Some(hidden) = s.projects.iter().find(|p| p.name == n).map(|p| p.hidden) {
+                    if hidden {
+                        let p = s.project_mut(&n);
+                        p.hidden = false;
+                        p.collapsed = None;
+                    } else {
+                        state::close_project(&mut s, &n, true);
+                    }
+                }
+            }
+            MenuAct::Unlist(n) => {
+                // removed from the list, but kept in the background; a session using it brings it back
+                state::close_project(&mut s, &n, true);
+                s.project_mut(&n).listed = false;
+            }
+            MenuAct::ShowAll => s.projects.iter_mut().filter(|p| p.listed).for_each(|p| {
                 p.hidden = false;
                 p.collapsed = None;
             }),
-            CMD_HIDE_ALL => s.projects.iter_mut().for_each(|p| p.hidden = true),
-            CMD_CLICK_THROUGH => s.click_through = !s.click_through,
-            CMD_CARRY_LEFT => s.carry_right = false,
-            CMD_CARRY_RIGHT => s.carry_right = true,
-            CMD_RESET_POS => {
+            MenuAct::HideAll => s.projects.iter_mut().filter(|p| p.listed).for_each(|p| p.hidden = true),
+            MenuAct::Spacing(v) => s.margin = v,
+            MenuAct::Snap(v) => s.snap = v,
+            MenuAct::Carry(b) => s.carry_right = b,
+            MenuAct::ClickThrough => s.click_through = !s.click_through,
+            MenuAct::Reset => {
                 for p in s.projects.iter_mut() {
                     p.placement = None;
                     p.collapsed = None;
                     p.attach = None;
                 }
             }
-            CMD_QUIT => {
-                drop(s);
-                state::save();
-                let _ = DestroyWindow(hwnd);
-                return;
-            }
-            c if (CMD_PROJECT_BASE..CMD_SPACING_BASE).contains(&c) => {
-                if let Some((name, hidden)) = s.projects.get(c - CMD_PROJECT_BASE).map(|p| (p.name.clone(), p.hidden)) {
-                    if hidden {
-                        let p = s.project_mut(&name);
-                        p.hidden = false;
-                        p.collapsed = None;
-                    } else {
-                        state::close_project(&mut s, &name, true);
-                    }
-                }
-            }
-            c if (CMD_SPACING_BASE..CMD_SNAP_BASE).contains(&c) => {
-                if let Some(v) = SPACINGS.get(c - CMD_SPACING_BASE) {
-                    s.margin = *v;
-                }
-            }
-            c if c >= CMD_SNAP_BASE => {
-                if let Some(v) = SNAPS.get(c - CMD_SNAP_BASE) {
-                    s.snap = *v;
-                }
-            }
-            _ => return,
+            MenuAct::Quit => quit = true,
         }
     }
     state::save();
+    if quit {
+        let _ = DestroyWindow(hwnd);
+        let _ = DestroyWindow(HWND(MAIN.load(Ordering::SeqCst) as *mut c_void));
+        return;
+    }
     refresh_all();
+    render_menu(hwnd);
+}
+
+unsafe extern "system" fn menu_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        WM_MOUSEMOVE => {
+            let pt = POINT { x: lo16(lparam.0), y: hi16(lparam.0) };
+            let idx = MENU.with(|m| m.borrow().iter().position(|it| it.act.is_some() && PtInRect(&it.rc, pt).as_bool()));
+            if !MENU_TRACKED.with(|t| t.replace(true)) {
+                let mut tme = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
+                let _ = TrackMouseEvent(&mut tme);
+            }
+            if MENU_HOVER.with(|h| h.replace(idx)) != idx {
+                render_menu(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE => {
+            MENU_TRACKED.with(|t| t.set(false));
+            if MENU_HOVER.with(|h| h.replace(None)).is_some() {
+                render_menu(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => {
+            let pt = POINT { x: lo16(lparam.0), y: hi16(lparam.0) };
+            let act = MENU.with(|m| m.borrow().iter().find(|it| it.act.is_some() && PtInRect(&it.rc, pt).as_bool()).and_then(|it| it.act.clone()));
+            if let Some(a) = act {
+                menu_act(hwnd, a);
+            }
+            LRESULT(0)
+        }
+        WM_ACTIVATE => {
+            if (wparam.0 & 0xFFFF) == 0 {
+                if MENU_ACTIVE.with(|a| a.get()) {
+                    let _ = DestroyWindow(hwnd); // clicked elsewhere: close
+                }
+            } else {
+                MENU_ACTIVE.with(|a| a.set(true));
+            }
+            LRESULT(0)
+        }
+        WM_KEYDOWN => {
+            if wparam.0 == 0x1B {
+                let _ = DestroyWindow(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            MENU_WND.store(0, Ordering::SeqCst);
+            MENU_HOVER.with(|h| h.set(None));
+            MENU_TRACKED.with(|t| t.set(false));
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+unsafe fn show_menu(_main: HWND) {
+    let old = MENU_WND.load(Ordering::SeqCst);
+    if old != 0 {
+        let _ = DestroyWindow(HWND(old as *mut c_void));
+    }
+    let mut pt = POINT::default();
+    let _ = GetCursorPos(&mut pt);
+    MENU_ANCHOR.with(|a| a.set((pt.x, pt.y)));
+    MENU_ACTIVE.with(|a| a.set(false));
+    MENU_HOVER.with(|h| h.set(None));
+    let hinst = GetModuleHandleW(None).unwrap();
+    let std::result::Result::Ok(h) = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW, w!("ClaudeOverlayMenu"), w!(""), WS_POPUP, 0, 0, 10, 10, None, None, hinst, None) else { return };
+    MENU_WND.store(h.0 as isize, Ordering::SeqCst);
+    render_menu(h);
+    let _ = ShowWindow(h, SW_SHOW);
+    let _ = SetForegroundWindow(h);
 }
 
 // ----------------------------------------------------------- card events
@@ -1228,12 +1429,21 @@ unsafe fn click_card(hwnd: HWND, x: i32, y: i32) {
             Hover::Item(i) => {
                 // done <-> orange (needs review)
                 let p = s.project_mut(&name);
+                let mut note = None;
                 if let Some(it) = p.items.get_mut(i) {
+                    let before = it.status;
                     it.status = match it.status {
                         Status::Completed => Status::Review,
                         Status::Review => Status::Completed,
                         o => o,
                     };
+                    if before != it.status {
+                        let what = if it.status == Status::Review { "orange (needs review)" } else { "done" };
+                        note = Some(format!("The user marked \"{}\" as {what} in the overlay. This is deliberate: take it as given and do not ask about it again.", it.content));
+                    }
+                }
+                if let Some(n) = note {
+                    p.notes.push(n);
                 }
             }
             Hover::Action(i) => {
@@ -1275,7 +1485,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     {
                         let mut s = state::lock();
                         let any_shown = s.projects.iter().any(|p| p.shown());
-                        for p in s.projects.iter_mut() {
+                        for p in s.projects.iter_mut().filter(|p| p.listed) {
                             if any_shown {
                                 p.hidden = true;
                             } else {
@@ -1447,6 +1657,14 @@ pub fn run() {
             ..Default::default()
         };
         RegisterClassW(&wc);
+        let wcm = WNDCLASSW {
+            lpfnWndProc: Some(menu_proc),
+            hInstance: hinst.into(),
+            lpszClassName: w!("ClaudeOverlayMenu"),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            ..Default::default()
+        };
+        RegisterClassW(&wcm);
         TASKBAR_CREATED.store(RegisterWindowMessageW(w!("TaskbarCreated")), Ordering::Relaxed);
 
         // Hidden window that owns the tray icon and the animation timer.

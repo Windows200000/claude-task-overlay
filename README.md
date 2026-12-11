@@ -22,8 +22,7 @@ Written in Rust with the raw Win32 API and GDI+ (no UI framework). About 330 KB,
   where the cursor left the screen. Click the arrow to bring it back.
 - **Clickable**: click a done or review task to toggle it between the two. Buttons from
   `wrap_up` highlight on hover.
-- **Tray menu**: show/hide per project, show/hide all, edge spacing, snap radius,
-  drag carries, click-through, reset positions, quit.
+- **Tray menu**: a terminal-style window. Each project has an X that removes it from the list (kept in the background; a session using the project brings it back). Also show/hide all, edge spacing, snap radius, drag carries, click-through, reset positions, quit.
 - **State survives restarts**: plans and positions are saved to `settings.json` next to the
   exe, and `--replace` hands over from a running instance without losing anything.
 
