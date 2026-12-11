@@ -13,7 +13,7 @@ use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Graphics::GdiPlus::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForSystem;
-use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -58,6 +58,8 @@ thread_local! {
     static PILLS: RefCell<HashMap<String, Vec<RECT>>> = RefCell::new(HashMap::new());
     /// project name -> (item index, rectangle) of items that can be toggled (done <-> review)
     static ITEMS: RefCell<HashMap<String, Vec<(usize, RECT)>>> = RefCell::new(HashMap::new());
+    /// reorder drag of a pending task: (project, current index, moved yet)
+    static REORDER: RefCell<Option<(String, usize, bool)>> = const { RefCell::new(None) };
     static TRACKED: RefCell<Vec<isize>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -190,6 +192,13 @@ impl Canvas {
         p
     }
 
+    unsafe fn fill_rect(&self, x: f32, y: f32, w: f32, h: f32, color: u32) {
+        let mut brush = null_mut();
+        GdipCreateSolidFill(color, &mut brush);
+        GdipFillRectangle(self.g, brush as *mut GpBrush, x, y, w, h);
+        GdipDeleteBrush(brush as *mut GpBrush);
+    }
+
     unsafe fn fill_rounded(&self, x: f32, y: f32, w: f32, h: f32, r: f32, fill: u32, border: u32) {
         let mut path = null_mut();
         GdipCreatePath(FillModeAlternate, &mut path);
@@ -302,13 +311,13 @@ impl Canvas {
 
         let lh = self.line_height(f_item);
         for (idx, it) in p.items.iter().enumerate() {
-            let toggle = matches!(it.status, Status::Completed | Status::Review);
+            let toggle = matches!(it.status, Status::Completed | Status::Review | Status::Pending);
             if draw && toggle {
                 let ih = self.measure(&it.content, f_item, width - text_x - pad).Height.max(lh);
                 let rc = RECT { left: 0, top: (y - 2.0 * s) as i32, right: width as i32, bottom: (y + ih + 3.0 * s) as i32 };
                 self.items.borrow_mut().push((idx, rc));
                 if self.hover.get() == Some(Hover::Item(idx)) {
-                    self.fill_rounded(0.0, y - 2.0 * s, width, ih + 5.0 * s, 0.0, argb(255, 48, 48, 48), argb(255, 48, 48, 48));
+                    self.fill_rect(0.0, y - 2.0 * s, width, ih + 5.0 * s, argb(255, 48, 48, 48));
                 }
             }
             let color = match it.status {
@@ -782,6 +791,16 @@ unsafe fn tick() {
 
 // ------------------------------------------------------------------- tray
 
+fn taskbar_is_light() -> bool {
+    use std::os::windows::process::CommandExt;
+    std::process::Command::new("reg")
+        .args(["query", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "/v", "SystemUsesLightTheme"])
+        .creation_flags(0x0800_0000)
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).contains("0x1"))
+        .unwrap_or(false)
+}
+
 unsafe fn make_icon() -> HICON {
     const N: i32 = 32;
     let bmi = BITMAPINFO {
@@ -804,7 +823,8 @@ unsafe fn make_icon() -> HICON {
         let t = (((px_ - a.0) * vx + (py - a.1) * vy) / (vx * vx + vy * vy)).clamp(0.0, 1.0);
         ((px_ - a.0 - t * vx).powi(2) + (py - a.1 - t * vy).powi(2)).sqrt()
     };
-    // Claude-style starburst (orange) with a small checklist badge (dark disc, white tick).
+    // Claude-style starburst (white, thin dark outline so it reads on light and dark taskbars)
+    // with a small orange checklist badge in the corner.
     let mut col = [0f32; 4]; // premultiplied r, g, b + alpha
     fn put(col: &mut [f32; 4], c: (f32, f32, f32), a: f32) {
         col[0] = c.0 * a + col[0] * (1.0 - a);
@@ -812,23 +832,27 @@ unsafe fn make_icon() -> HICON {
         col[2] = c.2 * a + col[2] * (1.0 - a);
         col[3] = a + col[3] * (1.0 - a);
     }
+    let light = taskbar_is_light();
+    const LENS: [f32; 12] = [15.0, 12.5, 14.5, 12.0, 15.0, 13.0, 14.5, 12.0, 15.0, 12.5, 14.0, 13.0];
     for y in 0..N {
         for x in 0..N {
             let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
             col = [0.0; 4];
-            let mut star = 0f32;
-            for k in 0..12 {
-                let ang = (k as f32) * std::f32::consts::PI / 6.0 + 0.12;
-                let len = if k % 2 == 0 { 14.5 } else { 11.0 };
-                let end = (14.5 + len * ang.cos(), 14.5 + len * ang.sin());
-                let d = seg(fx, fy, (14.5, 14.5), end);
-                star = star.max((1.9 - d + 0.5).clamp(0.0, 1.0));
+            let mut dmin = 99.0f32;
+            for (k, len) in LENS.iter().enumerate() {
+                let ang = (k as f32) * std::f32::consts::PI / 6.0 - 1.5708;
+                let end = (16.0 + len * ang.cos(), 16.0 + len * ang.sin());
+                dmin = dmin.min(seg(fx, fy, (16.0, 16.0), end));
             }
-            put(&mut col, (217.0, 119.0, 87.0), star);
-            let bd = ((fx - 23.0).powi(2) + (fy - 23.0).powi(2)).sqrt();
-            put(&mut col, (22.0, 22.0, 22.0), (9.0 - bd + 0.5).clamp(0.0, 1.0));
-                        let chk = (seg(fx, fy, (18.5, 23.0), (21.8, 26.2)).min(seg(fx, fy, (21.8, 26.2), (27.5, 19.5))) - 1.1).clamp(0.0, 1.0);
-            put(&mut col, (245.0, 245.0, 245.0), 1.0 - chk);
+            let r = 1.45;
+            let (fg, halo) = if light { ((30.0, 30.0, 30.0), (245.0, 245.0, 245.0)) } else { ((250.0, 250.0, 250.0), (20.0, 20.0, 20.0)) };
+            put(&mut col, halo, (r + 1.0 - dmin + 0.5).clamp(0.0, 1.0) * 0.5);
+            put(&mut col, fg, (r - dmin + 0.5).clamp(0.0, 1.0));
+            let bd = ((fx - 24.5).powi(2) + (fy - 24.5).powi(2)).sqrt();
+            put(&mut col, (20.0, 20.0, 20.0), (7.6 - bd + 0.5).clamp(0.0, 1.0));
+            put(&mut col, (217.0, 119.0, 87.0), (6.5 - bd + 0.5).clamp(0.0, 1.0));
+            let chk = (seg(fx, fy, (21.0, 24.7), (23.4, 27.1)).min(seg(fx, fy, (23.4, 27.1), (28.0, 21.6))) - 1.1).clamp(0.0, 1.0);
+            put(&mut col, (255.0, 255.0, 255.0), (1.0 - chk) * (6.5 - bd + 0.5).clamp(0.0, 1.0));
             let a = col[3];
             let (r, g, b) = if a > 0.0 { ((col[0] / a) as u32, (col[1] / a) as u32, (col[2] / a) as u32) } else { (0, 0, 0) };
             px[(y * N + x) as usize] = (((a * 255.0) as u32) << 24) | (r << 16) | (g << 8) | b;
@@ -982,7 +1006,10 @@ unsafe fn render_menu(hwnd: HWND) {
     let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
     let hover = MENU_HOVER.with(|c| c.get());
     with_surface(hwnd, w, h, s, &|c| {
-        c.fill_rounded(0.0, 0.0, w as f32, h as f32, 0.0, argb(240, 10, 10, 10), argb(255, 85, 85, 85));
+        c.fill_rect(0.0, 0.0, w as f32, h as f32, argb(246, 12, 12, 12));
+        let bpen = c.pen(argb(255, 95, 95, 95), 1.0);
+        GdipDrawRectangle(c.g, bpen, 0.0, 0.0, w as f32 - 1.0, h as f32 - 1.0);
+        GdipDeletePen(bpen);
         let f = c.font(11.5, false);
         let lh = c.line_height(f);
         let px = 8.0 * s;
@@ -990,7 +1017,7 @@ unsafe fn render_menu(hwnd: HWND) {
             let hot = hover == Some(i) && it.act.is_some();
             let (l, t, rr, b) = (it.rc.left as f32, it.rc.top as f32, it.rc.right as f32, it.rc.bottom as f32);
             let ty = t + ((b - t) - lh) / 2.0;
-            let row_bg = |col: u32| c.fill_rounded(l, t, rr - l, b - t, 0.0, col, col);
+            let row_bg = |col: u32| c.fill_rect(l, t, rr - l, b - t, col);
             match &it.kind {
                 MenuKind::Label(tx) => {
                     c.text(tx, f, argb(255, 125, 125, 125), l + px, ty, rr - l, true);
@@ -1453,6 +1480,7 @@ unsafe fn click_card(hwnd: HWND, x: i32, y: i32) {
                 }
                 if let Some(n) = note {
                     p.notes.push(n);
+                    p.user_dirty = true;
                 }
             }
             Hover::Action(i) => {
@@ -1524,6 +1552,30 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
         }
         WM_MOUSEMOVE if !is_main => {
+            if let Some((name, idx, _)) = REORDER.with(|r| r.borrow().clone()) {
+                let y = hi16(lparam.0);
+                let target = ITEMS.with(|m| m.borrow().get(&name).and_then(|v| v.iter().find(|(_, rc)| y >= rc.top && y < rc.bottom).map(|(i, _)| *i)));
+                if let Some(t) = target {
+                    if t != idx {
+                        let moved = {
+                            let mut s = state::lock();
+                            let p = s.project_mut(&name);
+                            if p.items.get(t).map(|i| i.status) == Some(Status::Pending) && idx < p.items.len() {
+                                let it = p.items.remove(idx);
+                                p.items.insert(t, it);
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if moved {
+                            REORDER.with(|r| *r.borrow_mut() = Some((name, t, true)));
+                            rerender(hwnd);
+                        }
+                    }
+                }
+                return LRESULT(0);
+            }
             let el = hit_element(hwnd, POINT { x: lo16(lparam.0), y: hi16(lparam.0) });
             let name = name_of(hwnd).unwrap_or_default();
             let new = el.map(|e| (name, e));
@@ -1540,6 +1592,23 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             if changed {
                 rerender(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONUP if !is_main => {
+            if let Some((name, _, moved)) = REORDER.with(|r| r.borrow_mut().take()) {
+                let _ = ReleaseCapture();
+                if moved {
+                    {
+                        let mut s = state::lock();
+                        let p = s.project_mut(&name);
+                        let note = format!("The user reordered the not-yet-started tasks in the overlay (deliberate). Current plan:\n{}", state::plan_text(p));
+                        p.notes.push(note);
+                        p.user_dirty = true;
+                    }
+                    state::save();
+                    refresh_all();
+                }
             }
             LRESULT(0)
         }
@@ -1564,6 +1633,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_LBUTTONDOWN if !is_main => {
+            {
+                let pt = POINT { x: lo16(lparam.0), y: hi16(lparam.0) };
+                if let Some(Hover::Item(i)) = hit_element(hwnd, pt) {
+                    let name = name_of(hwnd).unwrap_or_default();
+                    let pending = state::lock().projects.iter().find(|p| p.name == name).and_then(|p| p.items.get(i).map(|it| it.status == Status::Pending)).unwrap_or(false);
+                    if pending {
+                        REORDER.with(|r| *r.borrow_mut() = Some((name, i, false)));
+                        let _ = SetCapture(hwnd);
+                        return LRESULT(0);
+                    }
+                }
+            }
             click_card(hwnd, lo16(lparam.0), hi16(lparam.0));
             LRESULT(0)
         }

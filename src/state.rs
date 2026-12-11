@@ -112,6 +112,8 @@ pub struct Project {
     pub listed: bool,
     /// Things the user did in the overlay (e.g. toggled a task) that Claude gets told with its next call.
     pub notes: Vec<String>,
+    /// The user changed the list (toggle/reorder) since a session last updated it: the next full replacement is refused once.
+    pub user_dirty: bool,
     pub placement: Option<Placement>,
     pub collapsed: Option<Collapsed>,
     pub attach: Option<Attach>,
@@ -135,6 +137,7 @@ impl Project {
             hidden: false,
             listed: true,
             notes: Vec::new(),
+            user_dirty: false,
             placement: None,
             collapsed: None,
             attach: None,
@@ -272,6 +275,24 @@ fn describe(p: &Project) -> String {
     }
 }
 
+/// "1. [done] text" lines, for showing a session the current list.
+pub fn plan_text(p: &Project) -> String {
+    p.items
+        .iter()
+        .enumerate()
+        .map(|(i, it)| {
+            let s = match it.status {
+                Status::Pending => "pending",
+                Status::InProgress => "in progress",
+                Status::Completed => "done",
+                Status::Review => "orange (needs review)",
+            };
+            format!("{}. [{}] {}", i + 1, s, it.content)
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn update_plan(args: &Value) -> Result<String, String> {
     let name = project_name(args);
     let mut st = lock();
@@ -289,6 +310,23 @@ fn update_plan(args: &Value) -> Result<String, String> {
         let title: String = args.get("title").and_then(Value::as_str).unwrap_or("").trim().chars().take(28).collect();
         if title.is_empty() {
             return Err("title is required with items: give this project a quick short title (2-4 words, e.g. \"Overlay app\")".into());
+        }
+        if p.user_dirty {
+            p.user_dirty = false;
+            let mut m = String::from("Not applied: the user changed this list in the overlay since your last update. Their changes are deliberate, so keep them.");
+            for n in &notes {
+                m.push(' ');
+                m.push_str(n);
+            }
+            if let Some(a) = &clicked {
+                m.push_str(&format!(" The user clicked \"{a}\" in the overlay."));
+            }
+            if !notes.iter().any(|n| n.contains("Current plan")) {
+                m.push_str("\nCurrent plan:\n");
+                m.push_str(&plan_text(p));
+            }
+            m.push_str("\nSend your plan again (items) with their order and states kept.");
+            return Err(m);
         }
         p.title = title;
         let arr = items.as_array().ok_or("items must be an array")?;

@@ -22,7 +22,7 @@ Never spend a message on this tool alone: send it IN THE SAME MESSAGE as another
 - Out of order: {\"done\": [2], \"start\": 4} (1-based). \
 - Plan changed, including right after the user interrupts or sends a new instruction mid-task: {\"items\"} again, the new whole list, so the shown list never shows an abandoned plan. \
 Keep exactly one step in_progress while working and none when everything is done. Do not also write the plan as a numbered list in your message: the overlay list is the plan. \
-The user can click a completed task in the overlay to turn it orange (needs review) and click an orange one to turn it done. That is a deliberate decision by the user: take it as given, never undo it, and never ask again about items they ticked off or left orange (the tool result tells you what they changed).",
+The user can click a completed task in the overlay to turn it orange (needs review) and click an orange one to turn it done. That is a deliberate decision by the user: take it as given, never undo it, and never ask again about items they ticked off or left orange (the tool result tells you what they changed). The user can also drag not-yet-started tasks to reorder them. If the user changed the list since your last update, your next full {items} update is refused once and returns the current list: send your plan again keeping their order and states, so you never overwrite what they did.",
         "inputSchema": {
           "type": "object",
           "properties": {
