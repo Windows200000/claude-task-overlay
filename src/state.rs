@@ -389,6 +389,13 @@ fn update_plan(args: &Value) -> Result<String, String> {
         p.items[k - 1].status = Status::InProgress;
     }
 
+    // Always show done (and orange) first, then in progress, then not started; stable within each group.
+    p.items.sort_by_key(|i| match i.status {
+        Status::Completed | Status::Review => 0,
+        Status::InProgress => 1,
+        Status::Pending => 2,
+    });
+
     let mut msg = if shown_new { format!("Plan shown ({n} steps).") } else { describe(p) };
     if let Some(a) = clicked {
         msg.push_str(&format!(" The user clicked \"{a}\" in the overlay."));
