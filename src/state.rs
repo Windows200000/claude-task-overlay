@@ -276,6 +276,23 @@ fn describe(p: &Project) -> String {
 }
 
 /// "1. [done] text" lines, for showing a session the current list.
+/// Done (and orange) first, then in progress, then not started; stable within each group.
+pub fn sort_items(p: &mut Project) {
+    p.items.sort_by_key(|i| match i.status {
+        Status::Completed | Status::Review => 0,
+        Status::InProgress => 1,
+        Status::Pending => 2,
+    });
+}
+
+/// Enforce the display order on every project (called before each redraw).
+pub fn normalize_order() {
+    let mut st = lock();
+    for p in st.projects.iter_mut() {
+        sort_items(p);
+    }
+}
+
 pub fn plan_text(p: &Project) -> String {
     p.items
         .iter()
@@ -390,11 +407,7 @@ fn update_plan(args: &Value) -> Result<String, String> {
     }
 
     // Always show done (and orange) first, then in progress, then not started; stable within each group.
-    p.items.sort_by_key(|i| match i.status {
-        Status::Completed | Status::Review => 0,
-        Status::InProgress => 1,
-        Status::Pending => 2,
-    });
+    sort_items(p);
 
     let mut msg = if shown_new { format!("Plan shown ({n} steps).") } else { describe(p) };
     if let Some(a) = clicked {

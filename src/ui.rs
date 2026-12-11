@@ -725,6 +725,7 @@ unsafe fn ensure_card(name: &str) -> HWND {
 }
 
 unsafe fn refresh_all() {
+    state::normalize_order();
     let st = state::snapshot();
     let old = FLAGS.with(|f| f.borrow().clone());
     let mut sizes: Vec<(String, i32, i32)> = Vec::new();
