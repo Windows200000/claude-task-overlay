@@ -977,6 +977,7 @@ enum MenuAct {
     Carry(bool),
     ClickThrough,
     Reset,
+    Restart,
     Quit,
 }
 
@@ -1066,6 +1067,8 @@ fn menu_items(st: &State, s: f32) -> (i32, i32, Vec<MenuItem>) {
     y += rh;
     v.push(MenuItem { rc: r(0, y, w, y + rh), act: Some(MenuAct::Reset), kind: MenuKind::Plain("reset positions".into()) });
     y += rh;
+    v.push(MenuItem { rc: r(0, y, w, y + rh), act: Some(MenuAct::Restart), kind: MenuKind::Plain("restart".into()) });
+    y += rh;
     v.push(MenuItem { rc: r(0, y, w, y + rh), act: Some(MenuAct::Quit), kind: MenuKind::Plain("quit".into()) });
     y += rh;
     (w, y + pad, v)
@@ -1149,6 +1152,7 @@ unsafe fn render_menu(hwnd: HWND) {
 
 unsafe fn menu_act(hwnd: HWND, a: MenuAct) {
     let mut quit = false;
+    let mut restart = false;
     {
         let mut s = state::lock();
         match a {
@@ -1184,10 +1188,20 @@ unsafe fn menu_act(hwnd: HWND, a: MenuAct) {
                     p.attach = None;
                 }
             }
+            MenuAct::Restart => restart = true,
             MenuAct::Quit => quit = true,
         }
     }
     state::save();
+    if restart {
+        // start a fresh copy with --replace: it takes over losslessly and asks this one to quit
+        if let std::result::Result::Ok(exe) = std::env::current_exe() {
+            use std::os::windows::process::CommandExt;
+            let _ = std::process::Command::new(exe).arg("--replace").creation_flags(0x0800_0000 | 0x0000_0008).spawn();
+        }
+        let _ = DestroyWindow(hwnd);
+        return;
+    }
     if quit {
         let _ = DestroyWindow(hwnd);
         let _ = DestroyWindow(HWND(MAIN.load(Ordering::SeqCst) as *mut c_void));

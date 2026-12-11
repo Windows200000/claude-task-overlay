@@ -23,7 +23,7 @@ Written in Rust with the raw Win32 API and GDI+ (no UI framework). About 330 KB,
 - **Clickable**: click a done or review task to toggle it between the two. Buttons from
   `wrap_up` highlight on hover.
 - **Reorder and guard**: drag a pending task to reorder it. After you toggle or reorder a task, Claude's next full `update_plan` is refused once and returns the current list, so your change is not overwritten.
-- **Tray menu**: a terminal-style window. Each project has an X that removes it from the list (kept in the background; a session using the project brings it back). Also show/hide all, edge spacing, snap radius, drag carries, click-through, reset positions, quit.
+- **Tray menu**: a terminal-style window. Each project has an X that removes it from the list (kept in the background; a session using the project brings it back). Also show/hide all, edge spacing, snap radius, drag carries, click-through, reset positions, restart (relaunches the overlay with all state kept), quit.
 - **State survives restarts**: plans and positions are saved to `settings.json` next to the
   exe, and `--replace` hands over from a running instance without losing anything.
 
