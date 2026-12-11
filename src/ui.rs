@@ -802,7 +802,85 @@ fn taskbar_is_light() -> bool {
         .unwrap_or(false)
 }
 
+/// Claude's own tray icon (from the installed Claude app) with a bold check mark added in the middle.
+/// Returns None when the Claude app is not installed, then the drawn star is used.
+unsafe fn real_claude_icon(light: bool) -> Option<HICON> {
+    const N: i32 = 32;
+    let base = std::path::Path::new(r"C:\Program Files\WindowsApps");
+    let dir = std::fs::read_dir(base)
+        .ok()?
+        .filter_map(|e| e.ok())
+        .find(|e| e.file_name().to_string_lossy().starts_with("Claude_"))?
+        .path()
+        .join("app")
+        .join("resources");
+    let file = dir.join(if light { "Tray-Win32.ico" } else { "Tray-Win32-Dark.ico" });
+    let wide: Vec<u16> = file.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
+    let src = LoadImageW(None, PCWSTR(wide.as_ptr()), IMAGE_ICON, N, N, LR_LOADFROMFILE).ok()?;
+    let src = HICON(src.0);
+    let mut ii = ICONINFO::default();
+    if GetIconInfo(src, &mut ii).is_err() {
+        let _ = DestroyIcon(src);
+        return None;
+    }
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: N,
+            biHeight: -N,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut buf = vec![0u32; (N * N) as usize];
+    let dc = GetDC(None);
+    let got = GetDIBits(dc, ii.hbmColor, 0, N as u32, Some(buf.as_mut_ptr() as *mut c_void), &bmi as *const _ as *mut BITMAPINFO, DIB_RGB_COLORS);
+    let _ = ReleaseDC(None, dc);
+    let _ = DeleteObject(ii.hbmColor);
+    let _ = DeleteObject(ii.hbmMask);
+    let _ = DestroyIcon(src);
+    if got == 0 {
+        return None;
+    }
+    let seg = |px_: f32, py: f32, a: (f32, f32), b: (f32, f32)| -> f32 {
+        let (vx, vy) = (b.0 - a.0, b.1 - a.1);
+        let t = (((px_ - a.0) * vx + (py - a.1) * vy) / (vx * vx + vy * vy)).clamp(0.0, 1.0);
+        ((px_ - a.0 - t * vx).powi(2) + (py - a.1 - t * vy).powi(2)).sqrt()
+    };
+    let ck: u32 = if light { 255 } else { 0 }; // black on the white icon, white on the dark one
+    for y in 0..N {
+        for x in 0..N {
+            let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
+            let d = seg(fx, fy, (7.5, 16.0), (13.5, 22.5)).min(seg(fx, fy, (13.5, 22.5), (25.0, 9.0)));
+            let cov = (3.0 - d + 0.5).clamp(0.0, 1.0);
+            if cov > 0.0 {
+                let px = &mut buf[(y * N + x) as usize];
+                let (sa, sr, sg, sb) = ((*px >> 24) & 255, (*px >> 16) & 255, (*px >> 8) & 255, *px & 255);
+                let a = (cov * 255.0) as u32;
+                let mix = |s: u32| ((ck * a + s * (255 - a) * sa / 255) / (a + (255 - a) * sa / 255).max(1)).min(255);
+                let oa = (a + (255 - a) * sa / 255).min(255);
+                *px = (oa << 24) | (mix(sr) << 16) | (mix(sg) << 8) | mix(sb);
+            }
+        }
+    }
+    let mut bits: *mut c_void = null_mut();
+    let color = CreateDIBSection(HDC::default(), &bmi, DIB_RGB_COLORS, &mut bits, HANDLE::default(), 0).ok()?;
+    std::ptr::copy_nonoverlapping(buf.as_ptr(), bits as *mut u32, buf.len());
+    let mask = CreateBitmap(N, N, 1, 1, None);
+    let info = ICONINFO { fIcon: BOOL(1), xHotspot: 0, yHotspot: 0, hbmMask: mask, hbmColor: color };
+    let icon = CreateIconIndirect(&info).ok();
+    let _ = DeleteObject(color);
+    let _ = DeleteObject(mask);
+    icon
+}
+
 unsafe fn make_icon() -> HICON {
+    if let Some(i) = real_claude_icon(taskbar_is_light()) {
+        return i;
+    }
     const N: i32 = 32;
     let bmi = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
