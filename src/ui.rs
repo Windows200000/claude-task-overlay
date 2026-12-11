@@ -1482,37 +1482,26 @@ unsafe fn finish_drag(hwnd: HWND) {
     ];
     let (edge, ratio) = over.iter().copied().fold((Edge::Left, 0.0f32), |a, b| if b.1 > a.1 { b } else { a });
 
-    if ratio > 0.45 {
-        // Collapse the whole carried group into arrow tabs, placed where the cursor left the screen.
-        let mut cur = POINT::default();
-        let _ = GetCursorPos(&mut cur);
-        let mut s = state::lock();
+    let collapse = ratio > 0.45;
+    if collapse {
+        // Keep the group exactly as it was: shift it as one block until it fits on screen again.
+        let (mut l, mut t, mut rt, mut b) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+        for (_, rr) in &rects {
+            l = l.min(rr.left);
+            t = t.min(rr.top);
+            rt = rt.max(rr.right);
+            b = b.max(rr.bottom);
+        }
+        let dx = if rt - l > wa.right - wa.left { wa.left - l } else if l < wa.left { wa.left - l } else if rt > wa.right { wa.right - rt } else { 0 };
+        let dy = if b - t > wa.bottom - wa.top { wa.top - t } else if t < wa.top { wa.top - t } else if b > wa.bottom { wa.bottom - b } else { 0 };
         for (n, rr) in &rects {
-            let (cw, ch) = (rr.right - rr.left, rr.bottom - rr.top);
-            let cy = rr.top.clamp(wa.top, (wa.bottom - ch).max(wa.top));
-            let cx = rr.left.clamp(wa.left, (wa.right - cw).max(wa.left));
-            let at_v = cur.y + ((rr.top + rr.bottom) / 2 - (r.top + r.bottom) / 2);
-            let at_h = cur.x + ((rr.left + rr.right) / 2 - (r.left + r.right) / 2);
-            let (at, pos, pl) = match edge {
-                Edge::Left => (at_v, wa.left, Placement { x: wa.left + m, y: cy, h: HSnap::Left, v: VSnap::None }),
-                Edge::Right => (at_v, wa.right, Placement { x: wa.right - cw - m, y: cy, h: HSnap::Right, v: VSnap::None }),
-                Edge::Top => (at_h, wa.top, Placement { x: cx, y: wa.top + m, h: HSnap::None, v: VSnap::Top }),
-                Edge::Bottom => (at_h, wa.bottom, Placement { x: cx, y: wa.bottom - ch - m, h: HSnap::None, v: VSnap::Bottom }),
-            };
-            let p = s.project_mut(n);
-            p.placement = Some(pl);
-            p.attach = None;
-            if *n == name {
-                p.collapsed = Some(Collapsed { edge, at, pos });
-                p.collapsed_with = None;
-            } else {
-                // the rest of the group folds into the same single arrow
-                p.collapsed = None;
-                p.collapsed_with = Some(name.clone());
+            if let Some(h) = card_hwnd(n) {
+                let _ = SetWindowPos(h, HWND_TOPMOST, rr.left + dx, rr.top + dy, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
             }
         }
-    } else {
-        // Also re-derive every card that was chained (in either direction) to a dragged card, so
+    }
+    {
+        // Re-derive every card that was chained (in either direction) to a dragged card, so
         // cards left behind lose any stale attachment to it instead of jumping after it.
         let st = state::snapshot();
         let mut touched = group.clone();
@@ -1537,8 +1526,36 @@ unsafe fn finish_drag(hwnd: HWND) {
         }
         rebuild_chains(&touched);
     }
+    if collapse {
+        // One arrow for the whole group, placed where the cursor left the screen; the rest hide
+        // behind it and come back, linked as they were, when it is clicked.
+        let mut cur = POINT::default();
+        let _ = GetCursorPos(&mut cur);
+        let at = match edge {
+            Edge::Left | Edge::Right => cur.y,
+            _ => cur.x,
+        };
+        let pos = match edge {
+            Edge::Left => wa.left,
+            Edge::Right => wa.right,
+            Edge::Top => wa.top,
+            Edge::Bottom => wa.bottom,
+        };
+        let mut s = state::lock();
+        for n in &group {
+            let p = s.project_mut(n);
+            if *n == name {
+                p.collapsed = Some(Collapsed { edge, at, pos });
+                p.collapsed_with = None;
+            } else {
+                p.collapsed = None;
+                p.collapsed_with = Some(name.clone());
+            }
+        }
+    }
     state::save();
 }
+
 
 fn hover_of(name: &str) -> Option<Hover> {
     HOVER.with(|h| h.borrow().as_ref().filter(|(n, _)| n == name).map(|(_, e)| *e))
