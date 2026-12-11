@@ -272,13 +272,14 @@ impl Canvas {
         let text_x = pad + icon_d + 8.0 * s;
         let mut y = pad;
 
-        let f_intro = self.font(12.0, true);
+        let f_intro = self.font(12.0, false);
+        let f_title = self.font(11.5, true);
         let f_item = self.font(12.0, false);
         let f_small = self.font(11.0, false);
         let f_ask = self.font(11.5, true);
 
         // header: project name on the left, close button on the right
-        let lh_small = self.line_height(f_small);
+        let lh_small = self.line_height(f_title);
         let close = close_rect(width as i32, s);
         let hh = lh_small.max((close.bottom - close.top) as f32);
         if draw {
@@ -288,7 +289,7 @@ impl Canvas {
             } else {
                 shown.clone()
             };
-            self.text(&name, f_small, argb(255, 245, 245, 245), pad, y + (hh - lh_small) / 2.0, width - 2.0 * pad - 20.0 * s, true);
+            self.text(&name, f_title, argb(255, 255, 255, 255), pad, y + (hh - lh_small) / 2.0, width - 2.0 * pad - 20.0 * s, true);
             let hot = self.hover.get() == Some(Hover::Close);
             if hot {
                 let mut hb = null_mut();
@@ -306,7 +307,7 @@ impl Canvas {
         y += hh + 8.0 * s;
 
         if !p.intro.is_empty() {
-            y += self.text(&p.intro, f_intro, argb(255, 255, 255, 255), pad, y, width - 2.0 * pad, draw) + 8.0 * s;
+            y += self.text(&p.intro, f_intro, argb(255, 160, 160, 160), pad, y, width - 2.0 * pad, draw) + 8.0 * s;
         }
 
         let lh = self.line_height(f_item);
@@ -865,10 +866,10 @@ unsafe fn real_claude_icon(light: bool) -> Option<HICON> {
     for y in 0..N {
         for x in 0..N {
             let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
-            let d = seg(fx, fy, (7.0, 16.0), (13.5, 23.0)).min(seg(fx, fy, (13.5, 23.0), (25.5, 8.5)));
+            let d = seg(fx, fy, (7.3, 16.0), (13.5, 22.6)).min(seg(fx, fy, (13.5, 22.6), (25.2, 8.9)));
             let px = &mut buf[(y * N + x) as usize];
-            over(px, halo, (4.6 - d + 0.5).clamp(0.0, 1.0));
-            over(px, core, (3.45 - d + 0.5).clamp(0.0, 1.0));
+            over(px, halo, (4.0 - d + 0.5).clamp(0.0, 1.0));
+            over(px, core, (2.95 - d + 0.5).clamp(0.0, 1.0));
         }
     }
     let mut bits: *mut c_void = null_mut();
