@@ -437,6 +437,7 @@ fn wrap_up(args: &Value) -> Result<String, String> {
             it.status = Status::Completed;
         }
     }
+    sort_items(p);
     p.recap = Some(recap);
     p.ask = args
         .get("ask")

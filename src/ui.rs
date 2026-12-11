@@ -621,7 +621,13 @@ unsafe fn position_all(st: &State, sizes: &[(String, i32, i32)]) -> HashMap<Stri
     let size_of = |n: &str| sizes.iter().find(|(x, _, _)| x == n).map(|(_, w, h)| (*w, *h));
     let mut pending: Vec<&Project> = Vec::new();
 
-    for p in st.projects.iter().filter(|p| p.shown()) {
+    // cards with a saved spot first; unplaced cards then stack in the default corner clear of them
+    let order: Vec<&Project> = st.projects.iter().filter(|p| p.shown() && p.collapsed.is_none() && p.attach.is_none() && p.placement.is_none()).collect();
+    for p in st.projects.iter().filter(|p| p.shown()).chain(order.iter().copied().filter(|_| false)) {
+        let unplaced = p.collapsed.is_none() && p.attach.is_none() && p.placement.is_none();
+        if unplaced {
+            continue;
+        }
         let Some((w, h)) = size_of(&p.name) else { continue };
         if let Some(c) = p.collapsed {
             let horiz = matches!(c.edge, Edge::Left | Edge::Right);
@@ -639,6 +645,27 @@ unsafe fn position_all(st: &State, sizes: &[(String, i32, i32)]) -> HashMap<Stri
             let (x, y) = standalone(st, p, w, h, m, &wa0, &mut stack);
             cards.insert(p.name.clone(), rect_at(x, y, w, h));
         }
+    }
+
+    for p in order {
+        let Some((w, h)) = size_of(&p.name) else { continue };
+        let nx = match st.corner {
+            Corner::TopLeft | Corner::BottomLeft => wa0.left + m,
+            _ => wa0.right - w - m,
+        };
+        for r in cards.values() {
+            if r.left < nx + w && r.right > nx {
+                let need = match st.corner {
+                    Corner::TopLeft | Corner::TopRight => r.bottom - (wa0.top + m),
+                    _ => (wa0.bottom - m) - r.top,
+                };
+                if need > stack {
+                    stack = need;
+                }
+            }
+        }
+        let (x, y) = standalone(st, p, w, h, m, &wa0, &mut stack);
+        cards.insert(p.name.clone(), rect_at(x, y, w, h));
     }
 
     // Glued cards follow their parent (so merged stacks stay merged when sizes or spacing change).
