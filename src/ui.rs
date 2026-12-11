@@ -865,10 +865,10 @@ unsafe fn real_claude_icon(light: bool) -> Option<HICON> {
     for y in 0..N {
         for x in 0..N {
             let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
-            let d = seg(fx, fy, (6.5, 16.0), (13.5, 23.5)).min(seg(fx, fy, (13.5, 23.5), (26.0, 8.0)));
+            let d = seg(fx, fy, (7.0, 16.0), (13.5, 23.0)).min(seg(fx, fy, (13.5, 23.0), (25.5, 8.5)));
             let px = &mut buf[(y * N + x) as usize];
-            over(px, halo, (5.6 - d + 0.5).clamp(0.0, 1.0));
-            over(px, core, (3.9 - d + 0.5).clamp(0.0, 1.0));
+            over(px, halo, (4.6 - d + 0.5).clamp(0.0, 1.0));
+            over(px, core, (3.45 - d + 0.5).clamp(0.0, 1.0));
         }
     }
     let mut bits: *mut c_void = null_mut();
