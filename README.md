@@ -53,7 +53,7 @@ Then tell your sessions to use it, for example in `CLAUDE.md`:
 | Tool | Purpose |
 | --- | --- |
 | `update_plan` | `project`, `title` (required with `items`), `intro`, `items` (`content` + `status`: `pending`, `in_progress`, `completed`, `review`), `advance`, `done: [n]`, `start: n` |
-| `wrap_up` | `recap`, optional `ask` and `actions` (buttons: `label`, `keep`; with `keep: true` they stay after a click, otherwise question and buttons disappear); checks off the step in progress |
+| `wrap_up` | `recap`, optional `ask` and `actions` (buttons: `label`, `keep`; with `keep: true` they stay after a click, otherwise question and buttons disappear); checks off the step in progress. mode: "state" shows 2-5 state buttons, one stays highlighted, clicks switch it and are reported to Claude; the default question buttons disappear after a click |
 | `overlay_control` | `show`, `hide`, `clear`, `click_through`, `move` (corner), `spacing`, `snap_radius`, `carry` (`side`: left/right), `answer` (read the clicked button), `wait_answer` (`timeout` seconds), `remove`, `quit`; optional `project` |
 
 Without a `project` the card is called `default`.

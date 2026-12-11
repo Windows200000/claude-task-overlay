@@ -337,18 +337,26 @@ impl Canvas {
                 y += 7.0 * s;
             }
             y += self.text(recap, f_small, argb(255, 181, 181, 181), pad, y, width - 2.0 * pad, draw) + 6.0 * s;
-            if let Some(ask) = &p.ask {
-                y += self.text(ask, f_ask, argb(255, 255, 255, 255), pad, y, width - 2.0 * pad, draw) + 6.0 * s;
+            if p.ask.is_some() || (p.state_mode && !p.actions.is_empty()) {
+                if let Some(ask) = &p.ask {
+                    y += self.text(ask, f_ask, argb(255, 255, 255, 255), pad, y, width - 2.0 * pad, draw) + 6.0 * s;
+                }
                 let mut x = pad;
+                let mut rows = 1;
                 for (i, label) in p.actions.iter().enumerate() {
                     let tw = self.measure(label, f_small, 1000.0).Width;
                     let pw = tw + 14.0 * s;
                     let ph = lh_small + 6.0 * s;
+                    if x > pad && x + pw > width - pad {
+                        x = pad;
+                        y += ph + 4.0 * s;
+                        rows += 1;
+                    }
                     if draw {
                         self.pills.borrow_mut().push(RECT { left: x as i32, top: y as i32, right: (x + pw) as i32, bottom: (y + ph) as i32 });
-                        let primary = i == 0;
+                        let primary = i == 0 && !p.state_mode;
                         let hot = self.hover.get() == Some(Hover::Action(i));
-                        let chosen = p.answer.as_deref() == Some(label.as_str());
+                        let chosen = if p.state_mode { p.selected.as_deref() == Some(label.as_str()) } else { p.answer.as_deref() == Some(label.as_str()) };
                         let (fill, border, fg) = if chosen {
                             (argb(255, 130, 220, 150), argb(255, 130, 220, 150), argb(255, 10, 30, 15))
                         } else if primary {
@@ -365,6 +373,7 @@ impl Canvas {
                     }
                     x += pw + 5.0 * s;
                 }
+                let _ = rows;
                 if !p.actions.is_empty() {
                     y += lh_small + 6.0 * s + 6.0 * s;
                 }
@@ -1450,7 +1459,10 @@ unsafe fn click_card(hwnd: HWND, x: i32, y: i32) {
                 // button clicked: Claude gets the label with its next update_plan/wrap_up result
                 let p = s.project_mut(&name);
                 if let Some(label) = p.actions.get(i).cloned() {
-                    let keep = p.keep.get(i).copied().unwrap_or(false);
+                    let keep = p.keep.get(i).copied().unwrap_or(false) || p.state_mode;
+                    if p.state_mode {
+                        p.selected = Some(label.clone());
+                    }
                     p.answer = Some(label);
                     if !keep {
                         p.ask = None;

@@ -104,6 +104,9 @@ pub struct Project {
     pub actions: Vec<String>,
     /// Parallel to `actions`: true = the buttons stay after a click, false = they disappear.
     pub keep: Vec<bool>,
+    /// true = the buttons are a state selector (one stays highlighted, clicks switch it, they never disappear).
+    pub state_mode: bool,
+    pub selected: Option<String>,
     pub hidden: bool,
     /// false = removed from the tray list (kept in the background; any session using the project brings it back).
     pub listed: bool,
@@ -127,6 +130,8 @@ impl Project {
             ask: None,
             actions: Vec::new(),
             keep: Vec::new(),
+            state_mode: false,
+            selected: None,
             hidden: false,
             listed: true,
             notes: Vec::new(),
@@ -152,6 +157,8 @@ impl Project {
         self.ask = None;
         self.actions.clear();
         self.keep.clear();
+        self.state_mode = false;
+        self.selected = None;
     }
 }
 
@@ -387,17 +394,26 @@ fn wrap_up(args: &Value) -> Result<String, String> {
                     let label = x.get("label").and_then(Value::as_str).or_else(|| x.as_str())?.to_string();
                     Some((label, x.get("keep").and_then(Value::as_bool).unwrap_or(false)))
                 })
-                .take(2)
+                .take(5)
                 .collect()
         })
         .unwrap_or_default();
+    let state_mode = args.get("mode").and_then(Value::as_str) == Some("state");
+    p.state_mode = state_mode;
+    let acts: Vec<(String, bool)> = if state_mode { acts } else { acts.into_iter().take(2).collect() };
     p.actions = acts.iter().map(|a| a.0.clone()).collect();
     p.keep = acts.iter().map(|a| a.1).collect();
-    if p.ask.is_none() {
+    if p.ask.is_none() && !state_mode {
         p.actions.clear();
         p.keep.clear();
     }
-    let mut msg: String = if p.ask.is_some() { "Next-step box shown with your question.".into() } else { "Recap shown; no question box (nothing pending).".into() };
+    if state_mode {
+        let want = args.get("selected").and_then(Value::as_str).map(str::to_string).or_else(|| p.selected.clone());
+        p.selected = want.filter(|w| p.actions.contains(w));
+    } else {
+        p.selected = None;
+    }
+    let mut msg: String = if state_mode { "State buttons shown.".into() } else if p.ask.is_some() { "Next-step box shown with your question.".into() } else { "Recap shown; no question box (nothing pending).".into() };
     if let Some(a) = clicked {
         msg.push_str(&format!(" The user clicked \"{a}\" in the overlay."));
     }
@@ -599,7 +615,7 @@ pub fn save() {
             let items: Vec<Value> = p.items.iter().map(|i| json!({"content": i.content, "status": enc_status(i.status)})).collect();
             o.insert(
                 "content".into(),
-                json!({"title": p.title, "intro": p.intro, "items": items, "recap": p.recap, "ask": p.ask, "actions": p.actions, "keep": p.keep}),
+                json!({"title": p.title, "intro": p.intro, "items": items, "recap": p.recap, "ask": p.ask, "actions": p.actions, "keep": p.keep, "state_mode": p.state_mode, "selected": p.selected}),
             );
         }
         if let Some(pl) = p.placement {
@@ -665,6 +681,8 @@ pub fn load() {
                 p.ask = c["ask"].as_str().map(str::to_string);
                 p.actions = c["actions"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
                 p.keep = c["keep"].as_array().map(|a| a.iter().map(|x| x.as_bool().unwrap_or(false)).collect()).unwrap_or_default();
+                p.state_mode = c["state_mode"].as_bool().unwrap_or(false);
+                p.selected = c["selected"].as_str().map(str::to_string);
             }
             if let Some(pl) = v.get("placement") {
                 p.placement = Some(Placement {

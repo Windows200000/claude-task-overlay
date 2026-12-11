@@ -58,10 +58,12 @@ The user can click a completed task in the overlay to turn it orange (needs revi
             "recap": {"type": "string", "description": "Two or three short sentences (at most 300 characters): what is now true or changed, then where it stands, including what is not done or not verified. No recommendation here."},
             "ask": {"type": "string", "description": "The one question (at most 100 characters) when the next move is the user's call: a choice of approach, a go-ahead, an approval. Just that one decision in one short sentence, with no reason or recommendation and without listing the options the buttons give. Omit it, and actions, when nothing waits on the user."},
             "actions": {
-              "type": "array", "maxItems": 2,
-              "description": "1-2 buttons that answer the ask, recommendation first (the first is the primary button). Labels are 1-3 words, e.g. \"Yes, fix it\" or \"Not now\".",
+              "type": "array", "maxItems": 5,
+              "description": "1-2 buttons (up to 5 in state mode) that answer the ask, recommendation first (the first is the primary button). Labels are 1-3 words, e.g. \"Yes, fix it\" or \"Not now\".",
               "items": {"type": "object", "properties": {"label": {"type": "string"}, "keep": {"type": "boolean", "description": "true: the buttons stay after a click. Default false: the question and buttons disappear once clicked."}}, "required": ["label"]}
             },
+            "mode": {"type": "string", "enum": ["answer", "state"], "description": "answer (default): buttons answer the ask and disappear once clicked. state: 2-5 buttons that act as a state selector: one stays highlighted, the user can switch it any time, they never disappear; ask is then an optional label."},
+            "selected": {"type": "string", "description": "State mode: the label that starts highlighted."},
             "blocked": {"type": "boolean", "description": "True when your work stops here until the user answers."}
           },
           "required": ["recap"]
